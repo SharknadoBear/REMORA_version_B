@@ -5,6 +5,7 @@
 #include <REMORA_BitwiseDiff.H>
 #include <REMORA_BoxLocalLoops.H>
 #include <REMORA_MaskPoints.H>
+#include <REMORA_InterfaceVelocity.H>
 #include <AMReX_Interp_C.H>
 #include <AMReX_MFInterp_C.H>
 
@@ -214,8 +215,12 @@ struct ReplayBand
         if constexpr (Valid) {
             for (int m = 0; m < 3; ++m) { dst(i,j,k,m) = src(i,j,k,m); }
         } else {
-            const Real v = mask(i,j,k) ? src(i,j,k,knew) : dst(i,j,k,knew);
-            for (int m = 0; m < 3; ++m) { dst(i,j,k,m) = v; }
+            const bool filled = mask(i,j,k);
+            const Real v = filled ? src(i,j,k,knew) : dst(i,j,k,knew);
+            // An interface face can read an unfilled ghost's knew concurrently.
+            for (int m = 0; m < 3; ++m) {
+                if (filled || m != knew) { dst(i,j,k,m) = v; }
+            }
         }
     }
 };
@@ -239,6 +244,55 @@ struct ReplayBands
             lists[3].copy<false>(p - lists[2].end, knew);
         } else {
             lists[4].copy<false>(p - lists[3].end, knew);
+        }
+    }
+};
+
+/** \brief Restore the time slots and apply the parent's transport in one pass.
+ *
+ * The valid face and flux masks are constructed from the same face layout and
+ * set width. Assign each face to its replay thread. Its two depths must see the
+ * surface after the ghost copy. Read that value from the cache or from an
+ * unchanged slot, never from a slot another thread may be writing.
+ */
+struct ReplayWithTransport
+{
+    ReplayBands bands;
+    Array4<Real const> h;
+    GpuArray<Array4<Real const>,2> flux, mask;
+    Box valid;
+    int know;
+
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    Real surface (int i, int j) const noexcept
+    {
+        const auto& z = bands.lists[4];
+        if (valid.contains(i,j,0)) { return z.dst(i,j,0,know); }
+        return z.mask(i,j,0) ? z.src(i,j,0,bands.knew) : z.dst(i,j,0,bands.knew);
+    }
+
+    template <int Dir>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    void face (int p) const noexcept
+    {
+        const ReplayBand& b = bands.lists[Dir];
+        b.copy<true>(p,bands.knew);
+        const auto [i,j,k] = b.pts[p];
+        const int x = i - (Dir == 0);
+        const int y = j - (Dir == 1);
+        remora_boundary::apply_transport(b.dst(i,j,k,bands.knew), flux[Dir], mask[Dir], i, j,
+                                         h(x,y,0), surface(x,y), h(i,j,0), surface(i,j));
+    }
+
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    void operator() (int p) const noexcept
+    {
+        if (p < bands.lists[0].end) {
+            face<0>(p);
+        } else if (p < bands.lists[1].end) {
+            face<1>(p-bands.lists[0].end);
+        } else {
+            bands(p);
         }
     }
 };
@@ -977,6 +1031,7 @@ REMORA::cf_2d_cacheable (int lev, int slot, const MultiFab& mf, int ncomp, bool 
  * @param[in] ubar_know  component know of ubar, for the boundary conditions
  * @param[in] vbar_know  component know of vbar
  * @param[in] zeta_know  component know of zeta
+ * @param[out] bands_filled  set true if the combined replay applies the interface flux
  * @param[in] before_exchange  work before the exchange, or empty. Receives true if all
  *                             ghost components have already been filled.
  * @return whether the fills were done; if false nothing was changed
@@ -984,9 +1039,10 @@ REMORA::cf_2d_cacheable (int lev, int slot, const MultiFab& mf, int ncomp, bool 
 bool
 REMORA::replay_cf_2d_fills (int lev, Real time, int knew, int know, Real dt2d,
                             const MultiFab& ubar_know, const MultiFab& vbar_know,
-                            const MultiFab& zeta_know,
+                            const MultiFab& zeta_know, bool& bands_filled,
                             const std::function<void(bool)>& before_exchange)
 {
+    amrex::ignore_unused(bands_filled);
     if (cf_2d_fill_cache == 0) { return false; }
 
     MultiFab* mfs[3]     = {vec_ubar[lev].get(), vec_vbar[lev].get(), vec_zeta[lev].get()};
@@ -1044,9 +1100,7 @@ REMORA::replay_cf_2d_fills (int lev, Real time, int knew, int know, Real dt2d,
 
 #ifdef AMREX_USE_GPU
     // A single interior box on one stream has no exchange or physical boundary
-    // writes. Move the velocity ghost copies ahead of set_2d_cf_bcs, which reads
-    // zeta and writes only valid velocity faces. Keep that calculation in its own
-    // launch: the depth at an interface face needs the updated zeta ghosts.
+    // writes. This makes every exterior zeta point a ghost-band point.
     if (!check && before_exchange && cf_fill_all_kcomp && Gpu::inStreamOrderedRegion()
         && Gpu::inLaunchRegion() && mfs[2]->boxArray().size() == 1 && !geom[lev].isAnyPeriodic()
         && int(cf_band.size()) > lev && cf_band[lev][0].matches(*mfs[0])
@@ -1056,6 +1110,9 @@ REMORA::replay_cf_2d_fills (int lev, Real time, int knew, int know, Real dt2d,
         const auto [up, u] = FPr_ubar[lev-1].KeptFaces();
         const auto [vp, v] = FPr_vbar[lev-1].KeptFaces();
         AMREX_ASSERT(u.nComp() == 3 && v.nComp() == 3);
+        const bool combine = !cf_flux_trend && cf_print_iface < 0 && cf_set_2d_bcs == 1
+            && cf_set_width >= 0 && cf_2d_fill_cache == 1
+            && mfs[2]->nGrow(0) >= 1 && mfs[2]->nGrow(1) >= 1;
         for (MFIter mfi(*mfs[2]); mfi.isValid(); ++mfi) {
             const int b = mfi.index();
             ReplayBands replay;
@@ -1070,9 +1127,24 @@ REMORA::replay_cf_2d_fills (int lev, Real time, int knew, int know, Real dt2d,
                 replay.lists[2+n] = {mfs[n]->array(b), cache[n]->vals->const_array(b),
                                      cache[n]->mask->const_array(b), band.data(mfi), end};
             }
-            ParallelFor(end, replay);
+            if (combine) {
+                // With no flux trend cf_interface_flux reads the start value only.
+                // Advance has already checked the time, generation and registration.
+                const auto [fu, fv] = cf_interface_flux(lev, time, zero);
+                ReplayWithTransport op{replay, vec_h[lev]->const_array(b),
+                    {fu->const_array(b), fv->const_array(b)},
+                    {vec_msku[lev]->const_array(b), vec_mskv[lev]->const_array(b)},
+                    mfs[2]->box(b), know};
+                ParallelFor(end, op);
+            } else {
+                ParallelFor(end, replay);
+            }
         }
-        before_exchange(true);
+        if (combine) {
+            bands_filled = true;
+        } else {
+            before_exchange(true);
+        }
         return true;
     }
 #endif

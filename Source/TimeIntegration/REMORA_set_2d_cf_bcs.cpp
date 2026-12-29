@@ -1,5 +1,5 @@
 #include <iomanip>
-#include <limits>
+#include <REMORA_InterfaceVelocity.H>
 #include <REMORA.H>
 #include <REMORA_PhysBCFunct.H>
 #include <REMORA_BitwiseDiff.H>
@@ -28,16 +28,9 @@ struct SetCFFace
     {
         if (cmask(i,j,0) != set_mask) { return; }
 
-        Real D = Real(0.5) * (h(i-di,j-dj,0,0) + zeta(i-di,j-dj,0,know) +
-                              h(i   ,j   ,0,0) + zeta(i   ,j   ,0,know));
-        if (D <= zero) { return; }
-
-        // D is positive here. An optimized CPU build may evaluate this on faces that return
-        // above too, with zeros loaded in place of their values. Flooring |D| keeps the division
-        // valid there without turning a negative D into a tiny divisor that would overflow.
-        vel(i,j,0,knew) = Dflux(i,j,0)
-                        / amrex::max(amrex::Math::abs(D), std::numeric_limits<Real>::min())
-                        * msk(i,j,0);
+        remora_boundary::apply_transport(vel(i,j,0,knew), Dflux, msk, i, j,
+                                         h(i-di,j-dj,0,0), zeta(i-di,j-dj,0,know),
+                                         h(i,j,0,0), zeta(i,j,0,know));
     }
 };
 

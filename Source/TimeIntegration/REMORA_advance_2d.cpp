@@ -1501,7 +1501,7 @@ REMORA::advance_2d (int lev,
                          knew, 1, 0, know, dt2d, zeta_know, false);
             zeta_corners_pending = !Gpu::inStreamOrderedRegion() || per.isAnyPeriodic();
         } else if (replay_cf_2d_fills(lev, t_old[lev], knew, know, dt2d,
-                                      ubar_know, vbar_know, zeta_know,
+                                      ubar_know, vbar_know, zeta_know, bands_filled,
                                       set_before_exchange ? std::function<void(bool)>(set_interface)
                                                           : std::function<void(bool)>())) {
             interface_set = set_before_exchange;

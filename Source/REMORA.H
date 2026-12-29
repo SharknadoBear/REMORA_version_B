@@ -1750,10 +1750,11 @@ public:
     /** \brief advance_2d's three fine-level barotropic fills with one exchange, when all
      *  three are cache hits; returns false, having changed nothing, otherwise. A given
      *  before_exchange runs just before that exchange. Its argument says whether the
-     *  replay also copied all three time components in all three ghost bands. */
+     *  replay also copied all three time components in all three ghost bands.
+     *  When the replay itself applies the transport it sets bands_filled directly. */
     bool replay_cf_2d_fills (int lev, amrex::Real time, int knew, int know, amrex::Real dt2d,
                              const amrex::MultiFab& ubar_know, const amrex::MultiFab& vbar_know,
-                             const amrex::MultiFab& zeta_know,
+                             const amrex::MultiFab& zeta_know, bool& bands_filled,
                              const std::function<void(bool)>& before_exchange = {});
 
     /** \brief Whether every box of a fine level, grown by the ghost cells of ubar, vbar and
