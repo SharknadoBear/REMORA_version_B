@@ -1,3 +1,4 @@
+CEXE_headers += REMORA_TracerFluxes.H
 CEXE_sources += REMORA_Advance.cpp
 CEXE_sources += REMORA_advance_2d.cpp
 CEXE_sources += REMORA_advance_2d_onestep.cpp

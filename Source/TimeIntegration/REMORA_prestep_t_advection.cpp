@@ -1,4 +1,5 @@
 #include <REMORA.H>
+#include "REMORA_TracerFluxes.H"
 
 using namespace amrex;
 
@@ -50,102 +51,13 @@ REMORA::prestep_t_advection (int lev, const Box& tbx,
                             Real dtau)
 {
     BL_PROFILE("REMORA::prestep_t_advection()");
-    const Box& domain = geom[lev].Domain();
-    const auto dlo = amrex::lbound(domain);
-    const auto dhi = amrex::ubound(domain);
-
-    GeometryData const& geomdata = geom[0].data();
-    bool is_periodic_in_x = geomdata.isPeriodic(0);
-    bool is_periodic_in_y = geomdata.isPeriodic(1);
-
-    const auto hadv = solverChoice.tracer_Hadv_scheme;
-    if (hadv != AdvectionScheme::upstream3 && hadv != AdvectionScheme::centered4) {
-        Error("Not a valid horizontal advection scheme");
-    }
-    const int upstream3 = (hadv == AdvectionScheme::upstream3) ? 1 : 0;
-
-    // The fluxes are needed on the faces of the tile, ubx and vbx; the gradients they
-    // are built from one face further out, on utbxp1 and vtbxp1.
-    Box ubx = surroundingNodes(tbx,0);
-    Box vbx = surroundingNodes(tbx,1);
-    Box utbxp1 = surroundingNodes(grow(tbx,0,1),0);
-    Box vtbxp1 = surroundingNodes(grow(tbx,1,1),1);
-
-    // Tile-private scratch: the gradients FX0 and FE0, and the fluxes FX and FE. Every
-    // cell that is read is written first. The river pass writes on the tile grown by one.
-    int ncomp = 0;
-    const int FX0_comp = ncomp++;
-    const int FE0_comp = ncomp++;
-    const int FX_comp  = ncomp++;
-    const int FE_comp  = ncomp++;
-    FArrayBox fab(grow(tbx,IntVect(NGROW,NGROW,0)),ncomp,amrex::The_Async_Arena());
-    auto FX0 = fab.array(FX0_comp);
-    auto FE0 = fab.array(FE0_comp);
-    auto FX  = fab.array(FX_comp);
-    auto FE  = fab.array(FE_comp);
-
-    // Gradients across the faces. Outside a non-periodic domain edge the gradient is the
-    // one on the edge face, so the face index is clamped to the domain's faces there.
-    const int ilo = is_periodic_in_x ? std::numeric_limits<int>::lowest() : dlo.x;
-    const int ihi = is_periodic_in_x ? std::numeric_limits<int>::max()    : dhi.x+1;
-    const int jlo = is_periodic_in_y ? std::numeric_limits<int>::lowest() : dlo.y;
-    const int jhi = is_periodic_in_y ? std::numeric_limits<int>::max()    : dhi.y+1;
-    ParallelFor(utbxp1, vtbxp1,
-    [=] AMREX_GPU_DEVICE (int i, int j, int k)
-    {
-        const int ii = amrex::min(amrex::max(i,ilo),ihi);
-        //should be t index 3
-        FX0(i,j,k)=(tempold(ii,j,k,nrhs)-tempold(ii-1,j,k,nrhs)) * msku(ii,j,0);
-    },
-    [=] AMREX_GPU_DEVICE (int i, int j, int k)
-    {
-        const int jj = amrex::min(amrex::max(j,jlo),jhi);
-        //should be t index 3
-        FE0(i,j,k)=(tempold(i,jj,k,nrhs)-tempold(i,jj-1,k,nrhs)) * mskv(i,jj,0);
-    });
-
-    // Fluxes on the faces of the tile, from the curvature (upstream3) or the averaged
-    // gradient (centered4) at the cells on either side of the face
-    Real cffa=one/Real(6.0);
-    Real cffb=one/Real(3.0);
-    AnyCTO(TypeList<CompileTimeOptions<0,1>>{}, {upstream3},
-    [&] (auto const& fx, auto const& fy) { ParallelFor(ubx, vbx, fx, fy); },
-    [=] AMREX_GPU_DEVICE (int i, int j, int k, auto up3)
-    {
-        if (up3.value) {
-            const Real curv_i   = -FX0(i  ,j,k)+FX0(i+1,j,k);
-            const Real curv_im1 = -FX0(i-1,j,k)+FX0(i  ,j,k);
-
-            Real max_Huon = std::max(Huon(i,j,k),Real(0.0));
-            Real min_Huon = std::min(Huon(i,j,k),Real(0.0));
-
-            FX(i,j,k)=Huon(i,j,k)*Real(0.5)*(tempold(i,j,k)+tempold(i-1,j,k))-
-                cffa*(curv_i*min_Huon+ curv_im1*max_Huon);
-        } else {
-            const Real grad_i   = Real(0.5)*(FX0(i  ,j,k)+FX0(i+1,j,k));
-            const Real grad_im1 = Real(0.5)*(FX0(i-1  ,j,k)+FX0(i  ,j,k));
-            FX(i,j,k)=Huon(i,j,k)*Real(0.5)*(tempold(i,j,k)+tempold(i-1,j,k)-
-                                       cffb*(grad_i-grad_im1));
-        }
-    },
-    [=] AMREX_GPU_DEVICE (int i, int j, int k, auto up3)
-    {
-        if (up3.value) {
-            const Real curv_j   = -FE0(i,j  ,k)+FE0(i,j+1,k);
-            const Real curv_jm1 = -FE0(i,j-1,k)+FE0(i,j  ,k);
-
-            Real max_Hvom = std::max(Hvom(i,j,k),Real(0.0));
-            Real min_Hvom = std::min(Hvom(i,j,k),Real(0.0));
-
-            FE(i,j,k)=Hvom(i,j,k)*Real(0.5)*(tempold(i,j,k)+tempold(i,j-1,k))-
-                cffa*(curv_j*min_Hvom+ curv_jm1*max_Hvom);
-        } else {
-            const Real grad_j   = Real(0.5)*(FE0(i,j  ,k)+FE0(i,j+1,k));
-            const Real grad_jm1 = Real(0.5)*(FE0(i,j-1,k)+FE0(i,j  ,k));
-            FE(i,j,k)=Hvom(i,j,k)*Real(0.5)*(tempold(i,j,k)+tempold(i,j-1,k)-
-                                       cffb*(grad_j- grad_jm1));
-        }
-    });
+    // Both face fluxes need the full scratch width for the following river pass.
+    FArrayBox fab(grow(tbx,IntVect(NGROW,NGROW,0)),2,The_Async_Arena());
+    auto FX = fab.array(0);
+    auto FE = fab.array(1);
+    remora_tracer::horizontal(tbx, geom[lev].Domain(), geom[0].data(),
+                              solverChoice.tracer_Hadv_scheme, nrhs, tempold,
+                              Huon, Hvom, msku, mskv, FX, FE);
 
     bool do_rivers_cons = (river_source.size() > 0);
     if (solverChoice.do_rivers) {
