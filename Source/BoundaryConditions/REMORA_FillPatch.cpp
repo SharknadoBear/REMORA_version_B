@@ -600,14 +600,47 @@ REMORA::FillPatch (int lev, Real time, MultiFab& mf_to_fill, Vector<MultiFab*> c
                 ctime = {time, time};
             }
 
-            amrex::FillPatchTwoLevels(mf_to_fill, mf_to_fill.nGrowVect(), IntVect(0,0,0),
-                                      time, cmf, ctime, fmf, ftime,
-                                      icomp, icomp, ncomp, geom[lev-1], geom[lev],
-                                      //null_bc, bccomp, null_bc, bccomp,
-                                      refRatio(lev-1),
-                                      mapper, domain_bcs_type, bccomp);
+            // On one interior box there is no other fine box to exchange with.
+            // For a face field FillSetKept has already restored all components
+            // on its perimeter. The face interpolater and cell_cons_interp (the
+            // component-wise limiter) can therefore fill all three time slots at
+            // once. Give each slot the boundary record of this one variable.
+            // Fill the cache, leaving all but the requested slot of the live
+            // field untouched. Mode 2 checks every use against the scalar fill.
+            bool batched = false;
+#ifdef AMREX_USE_GPU
+            if (cacheable && !hit && mf_to_fill.nComp() == 3 && Gpu::inLaunchRegion()
+                && ParallelDescriptor::NProcs() == 1 && mf_to_fill.boxArray().size() == 1
+                && !geom[lev].isAnyPeriodic() && cf_2d_interior(lev)
+                && vec_zeta[lev]->boxArray()[0].coarsenable(refRatio(lev-1))
+                && cmf[0]->nComp() == 3 && cmf[1]->nComp() == 3
+                && fmf[0] == &mf_to_fill && cf_set_width == 0
+                && (cf_cache_slot == 2 ||
+                    (cf_cache_slot == 0 && FPr_ubar[lev-1].CanReplaySet(mf_to_fill, time)) ||
+                    (cf_cache_slot == 1 && FPr_vbar[lev-1].CanReplaySet(mf_to_fill, time)))) {
+                const Vector<BCRec> bcs(3, domain_bcs_type[bccomp]);
+                amrex::FillPatchTwoLevels(*cache->vals, mf_to_fill.nGrowVect(), IntVect(0),
+                                          time, cmf, ctime, fmf, ftime, 0, 0, 3,
+                                          geom[lev-1], geom[lev], refRatio(lev-1), mapper, bcs, 0);
+                for (int n = 0; n < 3; ++n) {
+                    cache->gen[n] = gen;
+                    cache->time[n] = time;
+                    cache->src[n] = crse_src;
+                }
+                hit = true;
+                batched = cf_2d_fill_cache == 1;
+            }
+#endif
+            if (batched) {
+                copy_on_mask(mf_to_fill, *cache->vals, cache->pts, icomp);
+            } else {
+                amrex::FillPatchTwoLevels(mf_to_fill, mf_to_fill.nGrowVect(), IntVect(0),
+                                          time, cmf, ctime, fmf, ftime,
+                                          icomp, icomp, ncomp, geom[lev-1], geom[lev],
+                                          refRatio(lev-1), mapper, domain_bcs_type, bccomp);
+            }
 
-            if (cacheable && hit) {
+            if (cacheable && hit && !batched) {
                 const Long ndiff = count_mask_diff(mf_to_fill, *cache->vals, *cache->mask, icomp);
                 if (ndiff > 0) {
                     amrex::Abort("remora.cf_2d_fill_cache = 2: the cached coarse-fine fill differs "
@@ -615,7 +648,7 @@ REMORA::FillPatch (int lev, Real time, MultiFab& mf_to_fill, Vector<MultiFab*> c
                                  + std::to_string(lev) + ", slot " + std::to_string(cf_cache_slot)
                                  + ")");
                 }
-            } else if (cacheable) {
+            } else if (cacheable && !batched) {
                 copy_on_mask(*cache->vals, mf_to_fill, cache->pts, icomp);
                 cache->gen[icomp]  = gen;
                 cache->time[icomp] = time;
