@@ -1751,6 +1751,14 @@ if (REMORA_ENABLE_PNETCDF AND NCMPIDIFF_EXE AND NCMPIDUMP_EXE)
     add_test_nc_history(DogboneAnalytic_ML_nc_history "remora_exec" "dogbone_ml_his_d02.nc")
     add_test_nc_layout(DogboneAnalytic_ML_nc_history_mgs8 DogboneAnalytic_ML_nc_history
                        "remora_exec" "dogbone_ml_his_d02.nc" "" "amr.max_grid_size=8")
+    # Continue a cropped history at a nonzero index origin.
+    compose_test_input_from_file(DogboneAnalytic_ML_compact_restart
+        ${CMAKE_CURRENT_BINARY_DIR}/test_files/DogboneAnalytic_ML_nc_history/DogboneAnalytic_ML_nc_history.i)
+    add_test_nc_history_restart(DogboneAnalytic_ML_compact_restart DogboneAnalytic_ML_compact_restart
+                                "remora_exec" "dogbone_ml_his_d02.nc" 50)
+    compose_test_input(DogboneAnalytic_ML_compact_abort DogboneAnalytic_MLmask_rr2)
+    add_test_abort(DogboneAnalytic_ML_compact_abort "remora_exec"
+                   "remora.netcdf_compact_nest requires fixed refinement")
 endif ()
 # A refined patch against the walls must keep the ring in its grow cells beyond the domain.
 # Injected from level 0, or evaluated on level 1 by hires_grid_level, the mask is the same, so

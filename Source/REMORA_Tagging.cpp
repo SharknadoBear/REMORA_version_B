@@ -908,6 +908,10 @@ REMORA::refinement_criteria_setup ()
                           && !(has_start || has_end || has_start_tot || has_end_tot);
         } // loop over criteria
 
+        if (netcdf_compact_nest && !static_only) {
+            Abort("remora.netcdf_compact_nest requires fixed refinement without field or time criteria");
+        }
+
         // With only static boxes, and the grid file's refinement variable, which is static
         // too, the grids never change, and each regrid still fills the ghost cells of the
         // level being regridded, tags and clusters the cells and checks the masks. The

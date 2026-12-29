@@ -1500,10 +1500,9 @@ REMORA::mask_arrays_for_write(int lev, Real fill_value, Real fill_where)
 }
 
 /**
- * The region of a level that its NetCDF output covers: the whole domain at that
- * level's resolution, so a refined level's file has one shape however the level was
- * made and wherever regridding moves it. Cells the level's grids don't cover hold
- * the fill value.
+ * By default each file covers the full domain at the level's resolution.
+ * For a fixed nest the user can instead request the bounding box of its grids.
+ * Cells in gaps within that box still hold the fill value.
  *
  * @param lev   level being written
  * @return      the region the NetCDF file covers
@@ -1511,6 +1510,9 @@ REMORA::mask_arrays_for_write(int lev, Real fill_value, Real fill_where)
 Box
 REMORA::netcdf_subdomain (int lev) const
 {
+    if (netcdf_compact_nest && lev > 0) {
+        return grids[lev].minimalBox();
+    }
     return geom[lev].Domain();
 }
 

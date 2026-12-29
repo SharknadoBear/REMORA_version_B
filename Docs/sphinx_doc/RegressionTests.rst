@@ -999,8 +999,9 @@ NetCDF output tests
 
 These write the masked ``DogboneAnalytic_maskring`` case, or a version of the two-level
 ``DogboneAnalytic_MLmask_rr2`` case with moving water, as NetCDF history files
-(``remora.plotfile_type = netcdf``). All but ``DogboneAnalytic_nc_chunks`` compare history files with
-PnetCDF's ``ncmpidiff`` (see :ref:`Testing`). They run in every PnetCDF build where CMake finds
+(``remora.plotfile_type = netcdf``). The chunk test checks times and the abort test checks input
+validation. The others compare history files with PnetCDF's ``ncmpidiff`` (see :ref:`Testing`).
+They run in every PnetCDF build where CMake finds
 ``ncmpidiff`` and ``ncmpidump``, and need no REMORA-data files.
 
 +------------------------------------+----------+------------------------------------------------------+
@@ -1031,6 +1032,12 @@ PnetCDF's ``ncmpidiff`` (see :ref:`Testing`). They run in every PnetCDF build wh
 +------------------------------------+----------+------------------------------------------------------+
 | DogboneAnalytic_ML_nc_history_mgs8 | 42 15 4  | splitting both levels into boxes of at most 8 cells  |
 |                                    |          | a side leaves the refined level's file unchanged     |
++------------------------------------+----------+------------------------------------------------------+
+| DogboneAnalytic_ML_compact_restart | 42 15 4  | a restart at step 50 reproduces all five records in  |
+|                                    |          | the compact refined history at a nonzero origin      |
++------------------------------------+----------+------------------------------------------------------+
+| DogboneAnalytic_ML_compact_abort   | 42 15 16 | a box with an end time is rejected when compact      |
+|                                    |          | NetCDF output is requested                           |
 +------------------------------------+----------+------------------------------------------------------+
 
 

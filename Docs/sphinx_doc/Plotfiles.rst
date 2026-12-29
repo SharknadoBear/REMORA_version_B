@@ -139,6 +139,9 @@ List of Parameters
 |                                        |                                   |                       |            |
 |                                        | when using land/sea mask          |                       |            |
 +----------------------------------------+-----------------------------------+-----------------------+------------+
+| **remora.netcdf_compact_nest**         | Write the bounding box of each    | false or true         | false      |
+|                                        | fixed refined level in NetCDF     |                       |            |
++----------------------------------------+-----------------------------------+-----------------------+------------+
 | **remora.netcdf_fill_value**           | fill value to use in NetCDF       | Real                  | 1.0e37     |
 |                                        |                                   |                       |            |
 |                                        | output to mask values             |                       |            |
@@ -348,20 +351,27 @@ Examples of Usage
    *out/plt_run_his00000_d01.nc*; and with ``remora.write_history_file = false``
    there is one file per output step, as in *out/plt_run00010_d01.nc*.
 
-   .. note::
+   By default each level covers the entire domain at that level's resolution.
+   This keeps the file shape fixed when refinement follows a field or moves
+   over time. Large regions of a fine file may contain only fill values.
+   AMReX plotfiles are an alternative for such runs. The
+   :ref:`xamrex<sec:xamrex>` reader supports multiple levels and time series.
 
-      NetCDF output is not recommended for runs with mesh refinement. Each refined
-      level is written over the whole domain at its own resolution, so the files are
-      large and slow to write, and most of each one is fill. For speed and disk space,
-      we recommend AMReX plotfiles (``remora.plotfile_type = amrex``) for these runs.
-      :ref:`xamrex<sec:xamrex>` reads them into Python with xarray, including time
-      series and multiple levels.
+   For a fixed nest, set ``remora.netcdf_compact_nest = true`` to limit each
+   refined file to the smallest index box containing its grids. The level 0
+   file keeps its original extent. The option requires static refinement.
+   Field-based or time-dependent criteria are rejected. The computational
+   mesh, time stepping, and two-way feedback are unchanged.
 
-   Every level's NetCDF file covers the whole domain at that level's resolution,
-   however the level was made (by static refinement boxes, by field-based tagging,
-   or both) and wherever regridding moves it. A level 1 file with refinement ratio
-   2 therefore has twice as many points in each horizontal direction as the level 0
-   file. Cells the level's grids don't cover hold the fill value
+   A fixed 288 by 240 interior produces ``xi_rho = 290`` and ``eta_rho = 242``
+   including one boundary cell on each side. Read ``Geom.smallend[0, :]``
+   for the zero-based index of the first interior cell in the full level.
+   For example, if this index is (288, 576, 0), interior point (j, i)
+   in the compact file corresponds to (j + 576, i + 288) in a full file
+   with the same staggering and boundary convention. Keep the same footprint
+   and output settings when continuing a history file from a checkpoint.
+
+   Cells the level's grids don't cover hold the fill value
    ``remora.netcdf_fill_value`` in every variable, the masks included, so they read
    as missing rather than as land. For this reason every variable of a refined level
    carries a ``_FillValue`` attribute, including the fixed grid variables (``h``,

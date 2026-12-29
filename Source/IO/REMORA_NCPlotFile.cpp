@@ -293,9 +293,8 @@ void REMORA::WriteNCPlotFile(int which_step, MultiFab const* plotMF, int lev,
                              MultiFab const* mf_omega, MultiFab const* mf_wvel) {
     BL_PROFILE("REMORA::WriteNCPlotFile()");
     // Each level is written to its own file, _d02 and up for the refined levels, the way
-    // ROMS names a nested grid. Every level's file covers the whole domain at that level's
-    // resolution, so a level covering nx by ny cells gets xi_rho = nx+2, xi_u = nx+1 and
-    // so on; a refined level's cells outside its grids hold the fill value.
+    // ROMS names a nested grid. A NetCDF region covering nx by ny cells gets
+    // xi_rho = nx+2, xi_u = nx+1 and so on. Uncovered cells hold the fill value.
     const std::string FullPath = netcdf_plot_path(which_step, lev);
 
     if (!REMORA::write_history_file) {
@@ -332,6 +331,11 @@ void REMORA::WriteNCPlotFile(int which_step, MultiFab const* plotMF, int lev,
     // The fixed grid variables are written with the header, and again whenever the
     // level's grids have changed since this run last wrote the file, so a level that
     // moves or grows fills in the cells it reaches
+    if (netcdf_compact_nest && lev > 0 && !hf.grids_written.empty() &&
+        hf.grids_written != grids[lev] &&
+        hf.grids_written.minimalBox() != netcdf_subdomain(lev)) {
+        amrex::Abort("The compact NetCDF history region changed while writing " + FullPath);
+    }
     const bool write_grid = write_header || grids[lev] != hf.grids_written;
     hf.grids_written = grids[lev];
 
@@ -391,6 +395,17 @@ long long REMORA::history_restart_record (int lev, const std::string& path)
             path, NC_NOWRITE, amrex::ParallelContext::CommunicatorSub(),
             MPI_INFO_NULL);
         fits = fits_level(ncf, subdomain);
+        if (fits && netcdf_compact_nest && lev > 0) {
+            // A different nest may have the same size but a shifted origin.
+            fits = ncf.has_var("Geom.smallend");
+            if (fits) {
+                int lo[AMREX_SPACEDIM];
+                ncf.var("Geom.smallend").get_all(lo, {0, 0}, {1, AMREX_SPACEDIM});
+                for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                    fits = fits && lo[d] == subdomain.smallEnd(d);
+                }
+            }
+        }
         if (fits) {
             nrec = ncf.dim("ocean_time").len();
             std::vector<double> times(nrec);
@@ -445,7 +460,7 @@ void REMORA::WriteNCPlotFile_which(int lev, MultiFab const* plotMF,
 
     const Box subdomain = netcdf_subdomain(lev);
 
-    // A refined level's file covers the whole domain at its resolution, and the cells its
+    // A refined level's file may have gaps within its NetCDF region. The cells its
     // grids don't cover are never written, so every variable there, the masks included,
     // holds the fill value. Every refined-level variable gets a _FillValue, since a level
     // may cover the domain at the header and shrink later. PnetCDF fills fixed-size

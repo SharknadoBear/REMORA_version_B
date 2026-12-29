@@ -2627,6 +2627,8 @@ private:
 
     /** \brief fill value for masked arrays in amrex plotfiles */
     amrex::Real plotfile_fill_value = zero;
+    /** \brief Limit refined NetCDF output to the fixed grid bounding box */
+    bool netcdf_compact_nest = false;
     /** \brief fill value for masked arrays in netcdf output */
     amrex::Real netcdf_fill_value = amrex::Real(1.0e37);
 

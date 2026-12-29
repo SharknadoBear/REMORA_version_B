@@ -341,6 +341,10 @@ say the baseline was right, and it cannot notice a feature that has silently sto
     as two box layouts, and requires identical files. ``add_test_nc_history_restart`` stops a run
     partway with a checkpoint, restarts it, and requires the history file the restart continues to end
     up identical to that of a continuous run.
+    ``DogboneAnalytic_ML_compact_restart`` checks this for a refined history whose
+    first cell has a nonzero index in the full domain.
+    ``DogboneAnalytic_ML_compact_abort`` uses ``add_test_abort`` to check that
+    compact output rejects a refinement box with an end time.
 
 ``add_test_nc_times``
     Registered in the same builds. Runs a case and requires each history file it names to hold exactly
