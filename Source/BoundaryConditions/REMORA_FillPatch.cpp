@@ -749,7 +749,13 @@ REMORA::replay_cf_2d_fills (int lev, Real time, int knew, int know, Real dt2d,
     }
     if (before_exchange) { before_exchange(); }
     const Periodicity& per = geom[lev].periodicity();
-    exchange_then_sync([&] {
+    // before_exchange is used only on a fine level clear of the physical boundary.
+    // The earlier fills at this time already updated the boundary time series.
+    if (Gpu::inStreamOrderedRegion() && before_exchange && !check &&
+        mfs[2]->boxArray().size() == 1 && !per.isAnyPeriodic()) {
+        return true;
+    }
+    exchange_then_sync(mfs[2]->boxArray().size(), per, [&] {
         amrex::FillBoundary(Vector<MultiFab*>{mfs[0], mfs[1], mfs[2]},
                             Vector<int>{knew, knew, knew}, Vector<int>{1, 1, 1},
                             Vector<IntVect>{mfs[0]->nGrowVect(), mfs[1]->nGrowVect(),

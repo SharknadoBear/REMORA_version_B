@@ -64,6 +64,14 @@ public:
     void FillSetKept (amrex::MultiFab& mf, amrex::Real time,
                       amrex::Vector<amrex::BCRec> const& bcs, bool check);
 
+    /** \brief A replay uses only the device copy. A fresh fill may communicate. */
+    [[nodiscard]] bool CanReplaySet (const amrex::MultiFab& mf, amrex::Real time) const
+    {
+        return m_set_pure == 1 && m_kept && m_kept_reg == m_reg_count && m_kept_time == time
+            && m_kept->boxArray() == mf.boxArray()
+            && m_kept->DistributionMap() == mf.DistributionMap();
+    }
+
     /** \brief Whether the set region's values depend on the registered coarse data alone. */
     bool SetValuesFromCoarseOnly ();
 

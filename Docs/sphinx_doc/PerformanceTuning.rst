@@ -222,6 +222,12 @@ boxes each) every level's work was even to 1 %.
   be placed a few cells away from the boundary at no cost to the science, do so.
 * Leave ``remora.cf_2d_fill_cache`` at its default of 1 (see :ref:`sec:cf2dcache`). The value
   2 recomputes every cached fill to check it and is for testing only.
+* On a single GPU rank, a level with one nonperiodic box can queue its remaining fast
+  steps on one stream after the first two predictor and corrector pairs. The stream
+  preserves the order of the kernels. The host waits before the 3D advance. A fine
+  level also needs a fully interior patch and reusable coarse-fine data. The solver
+  checks eligibility each time it advances a level. Rivers, 2D climatology nudging
+  and layouts that need exchanges retain the usual synchronization.
 * Static nests: set ``amr.regrid_int = -1`` (see above).
 
 For scale: on Perlmutter, the refined Upwelling problem (512 x 1024 x 40 coarse cells with

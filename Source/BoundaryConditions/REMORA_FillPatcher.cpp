@@ -319,8 +319,6 @@ void REMORAFillPatcher::FillSetKept (MultiFab& mf, Real time, Vector<BCRec> cons
     const IndexType ixt = mf.boxArray().ixType();
     const int nwrite = (ixt.nodeCentered(2) && !ixt.nodeCentered(0) && !ixt.nodeCentered(1))
                      ? 1 : m_ncomp;
-    const bool same_layout = m_kept && m_kept->boxArray() == mf.boxArray()
-                             && m_kept->DistributionMap() == mf.DistributionMap();
     const int set_mask = m_set_mask;
     const MaskPoints& pts = m_set_pts;
     // The list is indexed by local box, so mf must share the mask's boxes and their owners
@@ -328,7 +326,7 @@ void REMORAFillPatcher::FillSetKept (MultiFab& mf, Real time, Vector<BCRec> cons
                                  && mf.DistributionMap() == m_cf_mask->DistributionMap()));
 
     PhysBCFunctNoOp no_bc;
-    if (m_set_pure && same_layout && m_kept_reg == m_reg_count && m_kept_time == time) {
+    if (CanReplaySet(mf, time)) {
         if (check) {
             MultiFab fresh(mf.boxArray(), mf.DistributionMap(), mf.nComp(), mf.nGrowVect());
             MultiFab::Copy(fresh, mf, 0, 0, mf.nComp(), mf.nGrowVect());
@@ -359,7 +357,8 @@ void REMORAFillPatcher::FillSetKept (MultiFab& mf, Real time, Vector<BCRec> cons
     Fill(mf, time, no_bc, bcs, m_set_mask);
     if (!m_set_pure) { return; }
 
-    if (!same_layout) {
+    if (!m_kept || m_kept->boxArray() != mf.boxArray()
+                || m_kept->DistributionMap() != mf.DistributionMap()) {
         m_kept = std::make_unique<MultiFab>(mf.boxArray(), mf.DistributionMap(), m_ncomp, 0);
     }
 #ifdef AMREX_USE_OMP

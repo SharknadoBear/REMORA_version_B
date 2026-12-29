@@ -3,6 +3,7 @@
 
 #include <AMReX_GpuControl.H>
 #include <AMReX_GpuDevice.H>
+#include <AMReX_Periodicity.H>
 
 #include <utility>
 
@@ -30,8 +31,13 @@
 class BoxLocalLoops
 {
 public:
-    BoxLocalLoops () { amrex::Gpu::streamSynchronize(); }
-    ~BoxLocalLoops () { amrex::Gpu::streamSynchronizeAll(); }
+    // In a stream-ordered region MFIter already orders these loops on the GPU.
+    BoxLocalLoops () {
+        if (!amrex::Gpu::inStreamOrderedRegion()) { amrex::Gpu::streamSynchronize(); }
+    }
+    ~BoxLocalLoops () {
+        if (!amrex::Gpu::inStreamOrderedRegion()) { amrex::Gpu::streamSynchronizeAll(); }
+    }
 
     BoxLocalLoops (const BoxLocalLoops&) = delete;
     BoxLocalLoops& operator= (const BoxLocalLoops&) = delete;
@@ -47,8 +53,10 @@ private:
  * this just runs f.
  */
 template <class F>
-void exchange_then_sync (F&& f)
+void exchange_then_sync (amrex::Long boxes, const amrex::Periodicity& per, F&& f)
 {
+    // The ordered fast steps have neither a neighbouring box nor a periodic image.
+    if (amrex::Gpu::inStreamOrderedRegion() && boxes == 1 && !per.isAnyPeriodic()) { return; }
     {
         [[maybe_unused]] amrex::Gpu::NoSyncRegion no_sync;
         std::forward<F>(f)();

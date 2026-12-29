@@ -1,5 +1,7 @@
 #include <REMORA.H>
 
+#include <optional>
+
 using namespace amrex;
 
 #ifdef REMORA_USE_FUNWAVE_FORT
@@ -39,9 +41,47 @@ REMORA::Advance (int lev, Real time, Real dt_lev, int iteration, int ncycle)
     // How ubar and vbar were last filled before the fast steps is not tracked, so no time
     // level counts as exchanged after its boundary conditions (see advance_2d)
     reset_uvbar_exchanged(lev);
+#ifdef AMREX_USE_GPU
+    // The first two pairs fill every time slot, read the boundary data at t_old and
+    // build the interface flux and the ghost bands. The layout, fill time and parent's
+    // registration stay fixed for the rest of this level's fast steps. On one
+    // nonperiodic box no same-level exchange can copy a point. Keep the remaining
+    // loops in program order on one stream until the 3D advance needs their results.
+    std::optional<Gpu::SingleStreamRegion> single;
+    std::optional<Gpu::StreamOrderedRegion> ordered;
+    const auto local_steps = [&] {
+        if (!Gpu::inLaunchRegion() || Gpu::inNoSyncRegion() || ParallelDescriptor::NProcs() != 1
+            || grids[lev].size() != 1 || geom[lev].isAnyPeriodic() || cf_set_2d_bcs != 1) {
+            return false;
+        }
+#ifdef REMORA_USE_NETCDF
+        if (solverChoice.do_rivers || solverChoice.do_m2_clim_nudg) { return false; }
+#endif
+        if (lev == 0) { return true; }
+        return cf_2d_fill_cache == 1 && cf_width >= 0 && cf_set_width >= 0
+            && !cf_impose_flux && !cf_flux_trend && cf_2d_interior(lev)
+            && int(cf_crse_gen.size()) >= lev
+            && FPr_ubar[lev-1].CanReplaySet(*vec_ubar[lev], t_old[lev])
+            && FPr_vbar[lev-1].CanReplaySet(*vec_vbar[lev], t_old[lev]);
+    };
+#endif
     for (int my_iif = 0; my_iif < nfast_counter; my_iif++) {
+#ifdef AMREX_USE_GPU
+        if (my_iif == 2 && my_iif < nfast && local_steps()) {
+            Gpu::streamSynchronizeAll();
+            single.emplace();
+            ordered.emplace();
+        }
+#endif
         advance_2d_onestep(lev, dt_lev, dtfast_lev, my_iif, nfast_counter);
     }
+#ifdef AMREX_USE_GPU
+    if (ordered) {
+        Gpu::streamSynchronize();
+        ordered.reset();
+        single.reset();
+    }
+#endif
 
 #ifdef REMORA_USE_FUNWAVE_FORT
     MultiFab* mf_rhoS = vec_rhoS[lev].get();

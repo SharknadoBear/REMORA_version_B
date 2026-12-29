@@ -99,7 +99,7 @@ void exchange_uvbar_and_zeta_corners (MultiFab& ubar, MultiFab& vbar, MultiFab* 
                                       const Periodicity& per)
 {
     const bool corners = zeta && per.isAnyPeriodic();
-    exchange_then_sync([&] {
+    exchange_then_sync(ubar.boxArray().size(), per, [&] {
         if (corners) {
             zeta->FBEP_nowait(0, zeta->nComp(), zeta->nGrowVect(), per, false, true);
         }
@@ -1388,7 +1388,7 @@ REMORA::advance_2d (int lev,
             // flight at once -- this runs every fast step -- then apply the conditions in
             // the same order as before.
             const Periodicity& per = geom[lev].periodicity();
-            exchange_then_sync([&] {
+            exchange_then_sync(vec_ubar[lev]->boxArray().size(), per, [&] {
                 amrex::FillBoundary(Vector<MultiFab*>{vec_ubar[lev].get(), vec_vbar[lev].get(),
                                                       vec_zeta[lev].get()},
                                     Vector<int>{knew, knew, knew}, Vector<int>{1, 1, 1},
@@ -1409,7 +1409,7 @@ REMORA::advance_2d (int lev,
             // them or writes zeta
             FillPatchBCs(lev, t_old[lev], *vec_zeta[lev], zeta_bc(), bdy_zeta(),
                          knew, 1, 0, know, dt2d, zeta_know, false);
-            zeta_corners_pending = true;
+            zeta_corners_pending = !Gpu::inStreamOrderedRegion() || per.isAnyPeriodic();
         } else if (replay_cf_2d_fills(lev, t_old[lev], knew, know, dt2d,
                                       ubar_know, vbar_know, zeta_know,
                                       set_before_exchange ? std::function<void()>(set_interface)
