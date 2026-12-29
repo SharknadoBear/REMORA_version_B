@@ -1,4 +1,5 @@
 #include <REMORA.H>
+#include <REMORA_BitwiseDiff.H>
 
 using namespace amrex;
 
@@ -94,8 +95,70 @@ REMORA::setup_step (int lev, Real time, Real dt_lev)
     if (cf_set_width > 0) {
         FillPatchNoBC(lev, time, *cons_new[lev], cons_new, BdyVars::t,0,true,true, cons_old, cons_new);
     }
-    FillPatchNoBC(lev, time, *xvel_new[lev], xvel_new, BdyVars::u,0,true,true, xvel_old, xvel_new);
-    FillPatchNoBC(lev, time, *yvel_new[lev], yvel_new, BdyVars::v,0,true,true, yvel_old, yvel_new);
+    auto fill_new_velocity = [&] () {
+        FillPatchNoBC(lev, time, U_new, xvel_new, BdyVars::u,0,true,true, xvel_old, xvel_new);
+        FillPatchNoBC(lev, time, V_new, yvel_new, BdyVars::v,0,true,true, yvel_old, yvel_new);
+    };
+#ifdef AMREX_USE_GPU
+    // Both fills use the same old/new parent pair and time. On one aligned
+    // interior patch, FillSet at width zero sets exactly the two normal
+    // interface faces from the parent. These are the only valid fine faces
+    // read to interpolate the horizontal halo. Leave the other valid faces
+    // and all physical (vertical) ghosts of the new state alone.
+    const IntVect ng = U_new.nGrowVect();
+    const IntVect halo(ng[0], ng[1], 0);
+    const Box& dom = geom[lev].Domain();
+    if (lev > 0 && Gpu::inLaunchRegion() && cf_2d_fill_cache > 0
+        && cf_width == 0 && cf_set_width == 0 && ParallelDescriptor::NProcs() == 1
+        && ba.size() == 1 && !geom[lev].isAnyPeriodic() && cf_2d_interior(lev)
+        && refRatio(lev-1)[2] == 1 && ba[0].coarsenable(refRatio(lev-1))
+        && ba[0].length(2) > 1 && ba[0].length(2) == dom.length(2)
+        && dom.contains(amrex::grow(ba[0], halo))
+        && U_new.nComp() == 1 && V_new.nComp() == 1
+        && U_old.nComp() == 1 && V_old.nComp() == 1
+        && U_old.nGrowVect() == ng && V_old.nGrowVect() == ng && V_new.nGrowVect() == ng
+        && U_old.boxArray() == U_new.boxArray() && V_old.boxArray() == V_new.boxArray()
+        && U_new.boxArray().size() == 1 && V_new.boxArray().size() == 1
+        && U_new.boxArray()[0] == amrex::surroundingNodes(ba[0], 0)
+        && V_new.boxArray()[0] == amrex::surroundingNodes(ba[0], 1)) {
+        BL_PROFILE("REMORA::setup_step_reuse_velocity()");
+        const bool check = cf_2d_fill_cache == 2;
+        MultiFab test_u, test_v;
+        if (check) {
+            test_u.define(U_new.boxArray(), dm, 1, ng);
+            test_v.define(V_new.boxArray(), dm, 1, ng);
+            MultiFab::Copy(test_u, U_new, 0, 0, 1, ng);
+            MultiFab::Copy(test_v, V_new, 0, 0, 1, ng);
+            fill_new_velocity();
+        }
+        for (MFIter mfi(U_new); mfi.isValid(); ++mfi) {
+            auto const& u = (check ? test_u : U_new).array(mfi);
+            auto const& v = (check ? test_v : V_new).array(mfi);
+            auto const& u0 = U_old.const_array(mfi);
+            auto const& v0 = V_old.const_array(mfi);
+            Box ux = U_new.boxArray()[0];
+            Box vy = V_new.boxArray()[0];
+            const Box ug = amrex::grow(ux, halo);
+            const Box vg = amrex::grow(vy, halo);
+            ux.grow(0, -1);
+            vy.grow(1, -1);
+            ParallelFor(ug, vg,
+            [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+                if (!ux.contains(i,j,k)) { u(i,j,k) = u0(i,j,k); }
+            },
+            [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+                if (!vy.contains(i,j,k)) { v(i,j,k) = v0(i,j,k); }
+            });
+        }
+        if (check && (count_bitwise_diff(test_u, U_new, 1, ng) != 0 ||
+                      count_bitwise_diff(test_v, V_new, 1, ng) != 0)) {
+            amrex::Abort("remora.cf_2d_fill_cache = 2: reused 3D velocity faces differ from a fresh fill");
+        }
+    } else
+#endif
+    {
+        fill_new_velocity();
+    }
 
     mf_rufrc->setVal(zero);
     mf_rvfrc->setVal(zero);
