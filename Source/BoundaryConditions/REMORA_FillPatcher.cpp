@@ -313,7 +313,7 @@ void REMORAFillPatcher::FillSetKept (MultiFab& mf, Real time, Vector<BCRec> cons
 {
     BL_PROFILE("REMORAFillPatcher::FillSetKept()");
     if (m_set_pure < 0) { m_set_pure = SetValuesFromCoarseOnly() ? 1 : 0; }
-    if (m_set_pure && !m_set_pts.matches(*m_cf_mask)) { m_set_pts.define(*m_cf_mask, m_set_mask); }
+    if (m_set_pure) { SetPoints(); }
 
     // Fill writes every component of the set cells, but one of a z-face
     const IndexType ixt = mf.boxArray().ixType();

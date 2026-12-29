@@ -13,6 +13,60 @@ using namespace amrex;
 PhysBCFunctNoOp null_bc;
 
 namespace {
+#ifdef AMREX_USE_GPU
+/** \brief Replay a barotropic field on either valid set faces or an exterior ghost band.
+ *
+ * Each face in FillSetKept gets all three stored components. Each ghost gets the
+ * interpolated value of knew in all three components. Where the interpolation did
+ * not write a ghost, copy its current knew as fill_ghost_kcomps would do.
+ */
+struct ReplayBand
+{
+    Array4<Real> dst;
+    Array4<Real const> src;
+    Array4<int const> mask;
+    const Dim3* pts;
+    int end;
+
+    /** \brief One point in this list. Keep the list index static in the device code. */
+    template <bool Valid>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    void copy (int p, int knew) const noexcept
+    {
+        const auto [i,j,k] = pts[p];
+        if constexpr (Valid) {
+            for (int m = 0; m < 3; ++m) { dst(i,j,k,m) = src(i,j,k,m); }
+        } else {
+            const Real v = mask(i,j,k) ? src(i,j,k,knew) : dst(i,j,k,knew);
+            for (int m = 0; m < 3; ++m) { dst(i,j,k,m) = v; }
+        }
+    }
+};
+
+/** \brief All five lists are disjoint by field or by valid versus ghost index. */
+struct ReplayBands
+{
+    GpuArray<ReplayBand,5> lists;
+    int knew;
+
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    void operator() (int p) const noexcept
+    {
+        if (p < lists[0].end) {
+            lists[0].copy<true>(p, knew);
+        } else if (p < lists[1].end) {
+            lists[1].copy<true>(p - lists[0].end, knew);
+        } else if (p < lists[2].end) {
+            lists[2].copy<false>(p - lists[1].end, knew);
+        } else if (p < lists[3].end) {
+            lists[3].copy<false>(p - lists[2].end, knew);
+        } else {
+            lists[4].copy<false>(p - lists[3].end, knew);
+        }
+    }
+};
+#endif
+
 /** \brief d = a at the listed cells */
 struct CopyOnMask
 {
@@ -673,14 +727,15 @@ REMORA::cf_2d_cacheable (int lev, int slot, const MultiFab& mf, int ncomp, bool 
  * @param[in] ubar_know  component know of ubar, for the boundary conditions
  * @param[in] vbar_know  component know of vbar
  * @param[in] zeta_know  component know of zeta
- * @param[in] before_exchange  work to do just before the exchange, or empty
+ * @param[in] before_exchange  work before the exchange, or empty. Receives true if all
+ *                             ghost components have already been filled.
  * @return whether the fills were done; if false nothing was changed
  */
 bool
 REMORA::replay_cf_2d_fills (int lev, Real time, int knew, int know, Real dt2d,
                             const MultiFab& ubar_know, const MultiFab& vbar_know,
                             const MultiFab& zeta_know,
-                            const std::function<void()>& before_exchange)
+                            const std::function<void(bool)>& before_exchange)
 {
     if (cf_2d_fill_cache == 0) { return false; }
 
@@ -722,7 +777,7 @@ REMORA::replay_cf_2d_fills (int lev, Real time, int knew, int know, Real dt2d,
         }
         fill_2d_from_parent(lev, time, knew, know, dt2d, ubar_know, vbar_know, zeta_know);
         if (before_exchange) {
-            before_exchange();
+            before_exchange(false);
             const Periodicity& per = geom[lev].periodicity();
             amrex::FillBoundary(Vector<MultiFab*>{mfs[0], mfs[1]}, Vector<int>{knew, knew},
                                 Vector<int>{1, 1},
@@ -737,6 +792,40 @@ REMORA::replay_cf_2d_fills (int lev, Real time, int knew, int know, Real dt2d,
         }
     }
 
+#ifdef AMREX_USE_GPU
+    // A single interior box on one stream has no exchange or physical boundary
+    // writes. Move the velocity ghost copies ahead of set_2d_cf_bcs, which reads
+    // zeta and writes only valid velocity faces. Keep that calculation in its own
+    // launch: the depth at an interface face needs the updated zeta ghosts.
+    if (!check && before_exchange && cf_fill_all_kcomp && Gpu::inStreamOrderedRegion()
+        && Gpu::inLaunchRegion() && mfs[2]->boxArray().size() == 1 && !geom[lev].isAnyPeriodic()
+        && int(cf_band.size()) > lev && cf_band[lev][0].matches(*mfs[0])
+        && cf_band[lev][1].matches(*mfs[1]) && cf_band[lev][2].matches(*mfs[2])
+        && FPr_ubar[lev-1].CanReplaySet(*mfs[0], time)
+        && FPr_vbar[lev-1].CanReplaySet(*mfs[1], time)) {
+        const auto [up, u] = FPr_ubar[lev-1].KeptFaces();
+        const auto [vp, v] = FPr_vbar[lev-1].KeptFaces();
+        AMREX_ASSERT(u.nComp() == 3 && v.nComp() == 3);
+        for (MFIter mfi(*mfs[2]); mfi.isValid(); ++mfi) {
+            const int b = mfi.index();
+            ReplayBands replay;
+            replay.knew = knew;
+            int end = up.size(mfi);
+            replay.lists[0] = {mfs[0]->array(b), u.const_array(b), {}, up.data(mfi), end};
+            end += vp.size(mfi);
+            replay.lists[1] = {mfs[1]->array(b), v.const_array(b), {}, vp.data(mfi), end};
+            for (int n = 0; n < 3; ++n) {
+                const auto& band = cf_band[lev][n];
+                end += band.size(mfi);
+                replay.lists[2+n] = {mfs[n]->array(b), cache[n]->vals->const_array(b),
+                                     cache[n]->mask->const_array(b), band.data(mfi), end};
+            }
+            ParallelFor(end, replay);
+        }
+        before_exchange(true);
+        return true;
+    }
+#endif
     if (cf_set_width >= 0) {
         FPr_ubar[lev-1].FillSetKept(*mfs[0], time, domain_bcs_type, check);
         FPr_vbar[lev-1].FillSetKept(*mfs[1], time, domain_bcs_type, check);
@@ -747,7 +836,7 @@ REMORA::replay_cf_2d_fills (int lev, Real time, int knew, int know, Real dt2d,
         const MaskPoints* pts[3]  = {&cache[0]->pts, &cache[1]->pts, &cache[2]->pts};
         copy_on_mask3(mfs, vals, pts, knew);
     }
-    if (before_exchange) { before_exchange(); }
+    if (before_exchange) { before_exchange(false); }
     const Periodicity& per = geom[lev].periodicity();
     // before_exchange is used only on a fine level clear of the physical boundary.
     // The earlier fills at this time already updated the boundary time series.

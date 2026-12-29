@@ -246,6 +246,14 @@ REMORA::cf_interface_flux_at (int lev, Real time, Vector<CFInterfaceFlux>& store
         c.u = std::make_unique<MultiFab>(du.boxArray(), du.DistributionMap(), 1, du.nGrowVect());
         c.v = std::make_unique<MultiFab>(dv.boxArray(), dv.DistributionMap(), 1, dv.nGrowVect());
     }
+#ifdef AMREX_USE_GPU
+    // Define resets the point lists along with the masks. Build them here on the
+    // first fill, before any stream-ordered replay, using the flux masks themselves.
+    if (Gpu::inLaunchRegion() && cf_2d_fill_cache == 1) {
+        FPr_Dubar[lev-1].SetPoints();
+        FPr_Dvbar[lev-1].SetPoints();
+    }
+#endif
     form(*c.u, *c.v);
 
     c.gen  = gen;
@@ -408,15 +416,35 @@ REMORA::set_2d_cf_bcs (int lev, Real time, int know, int knew, Real frac)
         for (MFIter mfi(*vec_ubar[lev]); mfi.isValid(); ++mfi)
         {
             const int b = mfi.index();
-            ParallelFor(vec_ubar[lev]->box(b), vec_vbar[lev]->box(b),
-                        SetCFFace{vec_ubar[lev]->array(b), Dubar_cf.const_array(b),
-                                  FPr_Dubar[lev-1].GetMask()->const_array(b),
-                                  vec_zeta[lev]->const_array(b), vec_h[lev]->const_array(b),
-                                  vec_msku[lev]->const_array(b), set_mask, know, knew, 1, 0},
-                        SetCFFace{vec_vbar[lev]->array(b), Dvbar_cf.const_array(b),
-                                  FPr_Dvbar[lev-1].GetMask()->const_array(b),
-                                  vec_zeta[lev]->const_array(b), vec_h[lev]->const_array(b),
-                                  vec_mskv[lev]->const_array(b), set_mask, know, knew, 0, 1});
+            const auto z = vec_zeta[lev]->const_array(b);
+            const auto h = vec_h[lev]->const_array(b);
+            const SetCFFace u{vec_ubar[lev]->array(b), Dubar_cf.const_array(b),
+                              FPr_Dubar[lev-1].GetMask()->const_array(b), z, h,
+                              vec_msku[lev]->const_array(b), set_mask, know, knew, 1, 0};
+            const SetCFFace v{vec_vbar[lev]->array(b), Dvbar_cf.const_array(b),
+                              FPr_Dvbar[lev-1].GetMask()->const_array(b), z, h,
+                              vec_mskv[lev]->const_array(b), set_mask, know, knew, 0, 1};
+#ifdef AMREX_USE_GPU
+            if (cf_2d_fill_cache == 1) {
+                const auto& up = FPr_Dubar[lev-1].SetPoints();
+                const auto& vp = FPr_Dvbar[lev-1].SetPoints();
+                const auto* ui = up.data(mfi);
+                const auto* vi = vp.data(mfi);
+                const int nu = up.size(mfi);
+                ParallelFor(nu + vp.size(mfi), [=] AMREX_GPU_DEVICE (int p)
+                {
+                    if (p < nu) {
+                        const Dim3 c = ui[p];
+                        u(c.x,c.y,c.z);
+                    } else {
+                        const Dim3 c = vi[p-nu];
+                        v(c.x,c.y,c.z);
+                    }
+                });
+                continue;
+            }
+#endif
+            ParallelFor(vec_ubar[lev]->box(b), vec_vbar[lev]->box(b), u, v);
         }
     } else {
 #ifdef _OPENMP

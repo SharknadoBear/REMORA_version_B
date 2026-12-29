@@ -1749,11 +1749,12 @@ public:
 
     /** \brief advance_2d's three fine-level barotropic fills with one exchange, when all
      *  three are cache hits; returns false, having changed nothing, otherwise. A given
-     *  before_exchange runs just before that exchange. */
+     *  before_exchange runs just before that exchange. Its argument says whether the
+     *  replay also copied all three time components in all three ghost bands. */
     bool replay_cf_2d_fills (int lev, amrex::Real time, int knew, int know, amrex::Real dt2d,
                              const amrex::MultiFab& ubar_know, const amrex::MultiFab& vbar_know,
                              const amrex::MultiFab& zeta_know,
-                             const std::function<void()>& before_exchange = {});
+                             const std::function<void(bool)>& before_exchange = {});
 
     /** \brief Whether every box of a fine level, grown by the ghost cells of ubar, vbar and
      *  zeta and one cell more, lies inside the domain: the physical boundary conditions and

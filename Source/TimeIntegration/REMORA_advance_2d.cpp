@@ -1363,17 +1363,19 @@ REMORA::advance_2d (int lev,
         const bool set_before_exchange = lev > 0 && set_2d_now && !rivers && cf_2d_interior(lev);
         // Component knew is at the end of the fast step
         const Real cf_frac = Real(my_iif+1) / Real(ndtfast);
-        const auto set_interface = [&] () {
+        bool bands_filled = false;
+        const auto set_interface = [&] (bool copied_bands) {
+            bands_filled = copied_bands;
             // With the fill cache on, the parent's interface flux and the ghost band are kept
             // and rebuilt, with exchanges, only when their inputs change. Building them first
             // leaves loops that read and write only each box's own data.
             std::optional<BoxLocalLoops> iface_local;
             if (cf_2d_fill_cache == 1) {
                 cf_interface_flux(lev, t_old[lev], cf_frac);
-                if (cf_fill_all_kcomp) { cf_ghost_band(lev, 2, *vec_zeta[lev]); }
+                if (cf_fill_all_kcomp && !bands_filled) { cf_ghost_band(lev, 2, *vec_zeta[lev]); }
                 iface_local.emplace();
             }
-            if (cf_fill_all_kcomp) {
+            if (cf_fill_all_kcomp && !bands_filled) {
                 fill_ghost_kcomps(*vec_zeta[lev], knew, cf_ghost_band(lev, 2, *vec_zeta[lev]));
             }
             set_2d_cf_bcs(lev, t_old[lev], know, knew, cf_frac);
@@ -1412,8 +1414,8 @@ REMORA::advance_2d (int lev,
             zeta_corners_pending = !Gpu::inStreamOrderedRegion() || per.isAnyPeriodic();
         } else if (replay_cf_2d_fills(lev, t_old[lev], knew, know, dt2d,
                                       ubar_know, vbar_know, zeta_know,
-                                      set_before_exchange ? std::function<void()>(set_interface)
-                                                          : std::function<void()>())) {
+                                      set_before_exchange ? std::function<void(bool)>(set_interface)
+                                                          : std::function<void(bool)>())) {
             interface_set = set_before_exchange;
         } else {
             fill_2d_from_parent(lev, t_old[lev], knew, know, dt2d,
@@ -1422,7 +1424,7 @@ REMORA::advance_2d (int lev,
 
         // See fill_ghost_kcomps: without this the components the solver reads in the ghost
         // band lag the one FillPatch just wrote by a whole parent step.
-        if (lev > 0 && cf_fill_all_kcomp) {
+        if (lev > 0 && cf_fill_all_kcomp && !bands_filled) {
             // A band is built, with an exchange, when the layout changes: before the box-local
             // loops
             const MaskPoints& band_z = cf_ghost_band(lev, 2, *vec_zeta[lev]);

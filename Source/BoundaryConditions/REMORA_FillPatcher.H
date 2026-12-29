@@ -6,6 +6,7 @@
 #include <AMReX_FillPatchUtil.H>
 #include <AMReX_Interp_C.H>
 #include <AMReX_MFInterp_C.H>
+#include <utility>
 
 class REMORAFillPatcher
 {
@@ -53,6 +54,13 @@ public:
 
     amrex::iMultiFab* GetMask () { return m_cf_mask.get(); }
 
+    /** \brief List this layout's set points once, outside any asynchronous loops. */
+    const MaskPoints& SetPoints ()
+    {
+        if (!m_set_pts.matches(*m_cf_mask)) { m_set_pts.define(*m_cf_mask, m_set_mask); }
+        return m_set_pts;
+    }
+
     /** \brief Fill fine data in the set region */
     template <typename BC>
     void FillSet (amrex::MultiFab& mf, amrex::Real time,
@@ -70,6 +78,14 @@ public:
         return m_set_pure == 1 && m_kept && m_kept_reg == m_reg_count && m_kept_time == time
             && m_kept->boxArray() == mf.boxArray()
             && m_kept->DistributionMap() == mf.DistributionMap();
+    }
+
+    /** \brief Valid faces and their values for a batched FillSetKept replay.
+     *  The caller checks CanReplaySet first. Both views expire on the next fill or Define. */
+    [[nodiscard]] std::pair<const MaskPoints&, const amrex::MultiFab&> KeptFaces () const
+    {
+        AMREX_ASSERT(m_kept && m_set_pts.matches(*m_cf_mask));
+        return {m_set_pts, *m_kept};
     }
 
     /** \brief Whether the set region's values depend on the registered coarse data alone. */
