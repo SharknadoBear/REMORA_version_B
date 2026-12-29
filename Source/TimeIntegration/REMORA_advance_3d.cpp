@@ -261,21 +261,7 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
         Array4<Real const> const& z_w = mf_z_w->const_array(mfi);
         Array4<Real const> const& h   = mf_h->const_array(mfi);
 
-        Box bx = mfi.tilebox();
         Box gbx1 = mfi.growntilebox(IntVect(NGROW-1,NGROW-1,0));
-        Box gbx2 = mfi.growntilebox(IntVect(NGROW,NGROW,0));
-        Box gbx21 = mfi.growntilebox(IntVect(NGROW,NGROW,NGROW-1));
-
-        Box tbxp1 = bx;
-        Box tbxp11 = bx;
-        Box tbxp2 = bx;
-        tbxp1.grow(IntVect(NGROW-1,NGROW-1,0));
-        tbxp2.grow(IntVect(NGROW,NGROW,0));
-        tbxp11.grow(IntVect(NGROW-1,NGROW-1,NGROW-1));
-
-        FArrayBox fab_FC(surroundingNodes(gbx2,2),1,amrex::The_Async_Arena());
-        FArrayBox fab_BC(gbx2,1,amrex::The_Async_Arena());
-        FArrayBox fab_CF(gbx21,1,amrex::The_Async_Arena());
 
         auto W   = mf_W.array(mfi);
 
@@ -390,18 +376,8 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
 
         Box bx = mfi.tilebox();
         Box gbx2 = mfi.growntilebox(IntVect(NGROW,NGROW,0));
-        Box gbx21 = mfi.growntilebox(IntVect(NGROW,NGROW,NGROW-1));
-
-        Box tbxp1 = bx;
-        Box tbxp11 = bx;
-        Box tbxp2 = bx;
-        tbxp1.grow(IntVect(NGROW-1,NGROW-1,0));
-        tbxp2.grow(IntVect(NGROW,NGROW,0));
-        tbxp11.grow(IntVect(NGROW-1,NGROW-1,NGROW-1));
 
         FArrayBox fab_FC(surroundingNodes(gbx2,2),1,amrex::The_Async_Arena());
-        FArrayBox fab_BC(gbx2,1,amrex::The_Async_Arena());
-        FArrayBox fab_CF(gbx21,1,amrex::The_Async_Arena());
 
         auto FC  = fab_FC.array();
         auto W   = mf_W.array(mfi);

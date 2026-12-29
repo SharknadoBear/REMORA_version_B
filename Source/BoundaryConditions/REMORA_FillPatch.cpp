@@ -92,25 +92,30 @@ bool fill_interior_ghosts (MultiFab& dst, const MultiFab& fine, int comp, int nc
     const Box valid = fine.boxArray()[0];
     const int dir = valid.type(0) == IndexType::NODE ? 0 : 1;
     const bool cell = valid.cellCentered();
+    const bool zface = valid.ixType() == IndexType(IntVect(0,0,1));
+    const bool side = !cell && !zface;
     const auto& ng = fine.nGrowVect();
     if (ng[0] <= 0 || ng[1] <= 0 || ng != dst.nGrowVect()
         || (cell && (mapper != &cell_cons_interp || nc > 3))
-        || (!cell && (mapper != &face_cons_linear_interp || valid.length(dir) <= 2
+        || (!cell && mapper != &face_cons_linear_interp)
+        || (side && (valid.length(dir) <= 2
             || valid.ixType() != IndexType(dir == 0 ? IntVect(1,0,0) : IntVect(0,1,0))))
         || valid.ixType() != cmf[0]->ixType()
         || !amrex::enclosedCells(valid).coarsenable(ratio)
         || valid.smallEnd(2) != fg.Domain().smallEnd(2)
-        || (valid.length(2) != fg.Domain().length(2) && (valid.length(2) != 1 || ng[2] != 0))) {
+        || (zface && ng[2] != 0)
+        || (valid.length(2) != fg.Domain().length(2)+int(zface)
+            && (valid.length(2) != 1 || ng[2] != 0))) {
         return false;
     }
     // Include the two bracketing faces when a ghost width is not a multiple
     // of the refinement ratio. Tangential interpolation uses one extra donor.
     IntVect pad(ng[0],ng[1],0);
-    if (!cell) { pad[dir] = ((ng[dir]+ratio[dir]-1)/ratio[dir])*ratio[dir]; }
+    if (side) { pad[dir] = ((ng[dir]+ratio[dir]-1)/ratio[dir])*ratio[dir]; }
     Box outer = amrex::grow(valid,pad);
     Box donor = amrex::coarsen(outer,ratio);
     donor.grow(1-dir,1);
-    if (cell) { donor.grow(dir,1); }
+    if (!side) { donor.grow(dir,1); }
     const Box dom = cg.Domain();
     if (!cmf[0]->boxArray()[0].contains(donor)
         || !dom.contains(amrex::enclosedCells(donor))) { return false; }
@@ -135,6 +140,19 @@ bool fill_interior_ghosts (MultiFab& dst, const MultiFab& fine, int comp, int nc
         coarse = interp.const_array();
     }
 
+    if (zface) {
+        // With no vertical refinement every z face is coarse-aligned.
+        // The normal interpolation pass is the identity, including at the top.
+        const GhostBand band(valid,ng[0],ng[1]);
+        ParallelFor(Long(band.row)*valid.length(2), [=] AMREX_GPU_DEVICE (Long p) {
+            const auto [i,j,k] = band(p);
+            for (int n = 0; n < nc; ++n) {
+                amrex::face_cons_linear_face_interp(i,j,k,n,dest,coarse,{},ratio,dom,2);
+            }
+        });
+        Gpu::streamSynchronize();
+        return true;
+    }
     if (cell) {
         fill_cell_band(valid,ng,ratio,nc,dom,coarse,dest);
         Gpu::streamSynchronize();
