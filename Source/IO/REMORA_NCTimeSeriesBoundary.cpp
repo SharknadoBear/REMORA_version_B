@@ -130,15 +130,20 @@ void NCTimeSeriesBoundary::Initialize()
                                   Orientation(Direction::y, Orientation::high)}) {
         // fill_from_bdyfiles takes the interpolated strip of every side, so each gets one; on a
         // side that takes no boundary data it holds 0. Only the sides read hold the two records.
-        // The arena is host-accessible (pinned on GPU builds).
-        m_dat_interp[ori] = amrex::FArrayBox(strip_box(domain, ori), 1, Arena_Used);
-        m_dat_interp[ori].setVal<amrex::RunOn::Host>(amrex::Real(0.0));
+        // File reads and broadcasts use the pinned before/after strips. The
+        // interpolated strip is produced and consumed by kernels many times
+        // per record. Keep that strip in the same arena as the solution.
+        m_dat_interp[ori] = amrex::FArrayBox(strip_box(domain, ori), 1, amrex::The_Arena());
+        m_dat_interp[ori].setVal<amrex::RunOn::Device>(amrex::Real(0.0));
         if (var_need_data[ori]) {
             m_sides.push_back(ori);
             m_dat_before[ori] = amrex::FArrayBox(strip_box(domain, ori), 1, Arena_Used);
             m_dat_after[ori]  = amrex::FArrayBox(strip_box(domain, ori), 1, Arena_Used);
         }
     }
+
+    // Subsequent boundary fills can use a different MFIter stream.
+    amrex::Gpu::streamSynchronize();
 
     // dummy initialization
     i_time_before = -100;

@@ -995,14 +995,6 @@ REMORA::advance_2d (int lev,
         auto znew = fab_znew.array();
         auto rzeta = mf_rzeta->array(mfi);
 
-        //
-        // Momentum fluxes at the rho and psi points around the tile: horizontal advection
-        // and harmonic viscosity (uv3dmix with Hz = Drhs and no time step), and the
-        // curvilinear terms. Per-tile, thread-private.
-        //
-        FArrayBox fab_flx(grow(bxD,IntVect(1,1,0)), n_flux_comps, The_Async_Arena());
-        auto flx = fab_flx.array();
-
         FreeSurfaceAndFluxes fs;
         fs.scr = mf.array(mfi);
         fs.ubar = ubar;
@@ -1027,7 +1019,7 @@ REMORA::advance_2d (int lev,
         fs.zeta = zeta;
         fs.rzeta = mf_rzeta->array(mfi);
         fs.znew = fab_znew.array();
-        fs.flx = flx;
+        fs.flx = {};
         fs.dlo = dlo;
         fs.dhi = dhi;
         fs.zcff1 = zcff1;
@@ -1061,7 +1053,7 @@ REMORA::advance_2d (int lev,
         ms.metv = vec_metric_v[lev]->const_array(mfi);
         ms.msku = mf_msku->const_array(mfi);
         ms.mskv = mf_mskv->const_array(mfi);
-        ms.flx = flx;
+        ms.flx = {};
         ms.zeta = zeta;
         ms.rufrc = rufrc;
         ms.rvfrc = rvfrc;
@@ -1160,6 +1152,13 @@ REMORA::advance_2d (int lev,
             continue;
         }
 #endif
+
+        // The split passes need a per-tile flux array for advection,
+        // viscosity and curvature. The fused kernel already supplied its
+        // own shared storage and never uses an arena allocation.
+        FArrayBox fab_flx(grow(bxD,IntVect(1,1,0)), n_flux_comps, The_Async_Arena());
+        fs.flx = fab_flx.array();
+        ms.flx = fs.flx;
 
 #ifdef AMREX_USE_GPU
         if (Gpu::inLaunchRegion()) {

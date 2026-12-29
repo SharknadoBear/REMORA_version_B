@@ -6,6 +6,27 @@
 using namespace amrex;
 
 #ifdef REMORA_USE_NETCDF
+namespace {
+// Opposite strips of a sufficiently wide domain have independent stencils.
+// Keep x before y, corners last and the original order for thin domains.
+template <class Low, class High>
+void fill_opposing_edges (int dir, const Box& low, const Box& high,
+                          Low const& apply_low, High const& apply_high)
+{
+#ifdef AMREX_USE_GPU
+    if (Gpu::inLaunchRegion() && low.ok() && high.ok()
+        && high.smallEnd(dir) - low.bigEnd(dir) > 4) {
+        ParallelFor(low, high, apply_low, apply_high);
+        return;
+    }
+#else
+    amrex::ignore_unused(dir);
+#endif
+    if (low.ok()) { ParallelFor(low, apply_low); }
+    if (high.ok()) { ParallelFor(high, apply_high); }
+}
+}
+
 /*
  * @param[in   ] lev           level to operate on
  * @param[inout] mf_to_fill    data on which to apply BCs
@@ -199,10 +220,10 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
 
             auto bcr = bcrs[0];
 
-            // Even though we don't loop over xlo itself, this is the right condition to check, since xlo_edge will always be the same for each grid,
-            // but if the grid doesn't include the low x-boundary, the xlo box will be invalid and the execution will be skipped.
-            if (!xlo.isEmpty() && apply_west) {
-                ParallelFor(grow(xlo_edge,IntVect(0,-1,0)), [=] AMREX_GPU_DEVICE (int i, int j, int k)
+            fill_opposing_edges(0,
+                !xlo.isEmpty() && apply_west ? grow(xlo_edge,IntVect(0,-1,0)) : Box(),
+                !xhi.isEmpty() && apply_east ? grow(xhi_edge,IntVect(0,-1,0)) : Box(),
+                [=] AMREX_GPU_DEVICE (int i, int j, int k)
                 {
                     Real bry_val = bdatxlo(ubound(xlo).x,j,k,0);
                     if (bcr.lo(0) == REMORABCType::clamped) {
@@ -260,12 +281,8 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                     for (int g = xlo.smallEnd(0); g < i; ++g) {
                         dest_arr(g,j,k,icomp+icomp_to_fill) = dest_arr(i,j,k,icomp+icomp_to_fill);
                     }
-                });
-            }
-
-            // See comment on xlo
-            if (!xhi.isEmpty() && apply_east) {
-                ParallelFor(grow(xhi_edge,IntVect(0,-1,0)), [=] AMREX_GPU_DEVICE (int i, int j, int k)
+                },
+                [=] AMREX_GPU_DEVICE (int i, int j, int k)
                 {
                     Real bry_val = bdatxhi(lbound(xhi).x,j,k,0);
                     if (bcr.hi(0) == REMORABCType::clamped) {
@@ -325,11 +342,11 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         dest_arr(g,j,k,icomp+icomp_to_fill) = dest_arr(i,j,k,icomp+icomp_to_fill);
                     }
                 });
-            }
 
-            // See comment on xlo
-            if (!ylo.isEmpty() && apply_south) {
-                ParallelFor(grow(ylo_edge,IntVect(-1,0,0)), [=] AMREX_GPU_DEVICE (int i, int j, int k)
+            fill_opposing_edges(1,
+                !ylo.isEmpty() && apply_south ? grow(ylo_edge,IntVect(-1,0,0)) : Box(),
+                !yhi.isEmpty() && apply_north ? grow(yhi_edge,IntVect(-1,0,0)) : Box(),
+                [=] AMREX_GPU_DEVICE (int i, int j, int k)
                 {
                     Real bry_val = bdatylo(i,ubound(ylo).y,k,0);
                     if (bcr.lo(1) == REMORABCType::clamped) {
@@ -388,12 +405,8 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                     for (int g = ylo.smallEnd(1); g < j; ++g) {
                         dest_arr(i,g,k,icomp+icomp_to_fill) = dest_arr(i,j,k,icomp+icomp_to_fill);
                     }
-                });
-            }
-
-            // See comment on xlo
-            if (!yhi.isEmpty() && apply_north) {
-                ParallelFor(grow(yhi_edge,IntVect(-1,0,0)), [=] AMREX_GPU_DEVICE (int i, int j, int k)
+                },
+                [=] AMREX_GPU_DEVICE (int i, int j, int k)
                 {
                     Real bry_val = bdatyhi(i,lbound(yhi).y,k,0);
                     if (bcr.hi(1) == REMORABCType::clamped) {
@@ -453,8 +466,6 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         dest_arr(i,g,k,icomp+icomp_to_fill) = dest_arr(i,j,k,icomp+icomp_to_fill);
                     }
                 });
-
-            }
             // Finish the corners after both adjacent sides and all their ghosts.
             remora_boundary::fill_corners(mf_to_fill.array(mfi,icomp+icomp_to_fill),
                 {(apply_west || apply_south) ? xlo_ylo : Box(),
