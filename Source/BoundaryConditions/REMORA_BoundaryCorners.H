@@ -22,6 +22,36 @@ inline bool sets_ghost (int type)
         || type == REMORABCType::reflect_even || type == REMORABCType::reflect_odd;
 }
 
+#ifdef AMREX_USE_GPU
+// For prescribed normal velocity both the face and its exterior rows
+// read only the imposed value and the mask. Keep the two distinct box
+// extents (the face may extend past the ghost strip at a box boundary).
+template <int Dir>
+inline void prescribed_normal (amrex::Box const& lo, amrex::Box const& lo_ghost,
+                               amrex::Box const& hi, amrex::Box const& hi_ghost,
+                               amrex::Array4<amrex::Real> const& dest,
+                               amrex::Array4<amrex::Real const> const& mask,
+                               amrex::GpuArray<amrex::Real,6> const* vals)
+{
+    using namespace amrex;
+    const GpuArray<Box,4> boxes{lo,lo_ghost,hi,hi_ghost};
+    GpuArray<Long,4> ends{};
+    Long count = 0;
+    for (int b = 0; b < 4; ++b) {
+        if (boxes[b].ok()) { count += boxes[b].numPts(); }
+        ends[b] = count;
+    }
+    if (!count) { return; }
+    ParallelFor(count, [=] AMREX_GPU_DEVICE (Long p)
+    {
+        int b = 0;
+        while (p >= ends[b]) { ++b; }
+        const auto iv = boxes[b].atOffset(p - (b == 0 ? 0 : ends[b-1]));
+        dest(iv[0],iv[1],iv[2]) = (*vals)[Dir + (b < 2 ? 0 : 3)] * mask(iv[0],iv[1],0);
+    });
+}
+#endif
+
 /** \brief Average the two adjacent sides at each enabled corner, after both sides are set.
  *
  * @param[inout] a      component to fill

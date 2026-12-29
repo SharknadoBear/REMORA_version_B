@@ -72,7 +72,9 @@ void REMORAPhysBCFunct::impose_yvel_bcs (const Array4<Real>& dest_arr, const Box
         Box bx_xlo(bx);  bx_xlo.setBig  (0,dom_lo.x-1);
         Box bx_xhi(bx);  bx_xhi.setSmall(0,dom_hi.x+1);
         ParallelFor(
-            grow(bx_xlo,IntVect(0,-1,0)) & dest_arr_box, ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
+            remora_boundary::sets_ghost(bcr.lo(0))
+                ? (grow(bx_xlo,IntVect(0,-1,0)) & dest_arr_box) : Box(),
+            ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
                 int iflip = dom_lo.x - 1- i;
                 if (bcr.lo(0) == REMORABCType::ext_dir) {
                     dest_arr(i,j,k) = bc_extdir_vals_ptr[bccomp+n][0]*mskv(i,j,0);
@@ -94,7 +96,9 @@ void REMORAPhysBCFunct::impose_yvel_bcs (const Array4<Real>& dest_arr, const Box
                     dest_arr(i,j,k) = -dest_arr(iflip,j,k)*mskv(i,j,0);
                 }
             },
-            grow(bx_xhi,IntVect(0,-1,0)) & dest_arr_box, ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
+            remora_boundary::sets_ghost(bcr.hi(0))
+                ? (grow(bx_xhi,IntVect(0,-1,0)) & dest_arr_box) : Box(),
+            ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
                 int iflip =  2*dom_hi.x + 1 - i;
                 if (bcr.hi(0) == REMORABCType::ext_dir) {
                     dest_arr(i,j,k) = bc_extdir_vals_ptr[bccomp+n][3]*mskv(i,j,0);
@@ -127,82 +131,93 @@ void REMORAPhysBCFunct::impose_yvel_bcs (const Array4<Real>& dest_arr, const Box
         Box bx_ylo_face(bx); bx_ylo_face.setSmall(1,dom_lo.y  ); bx_ylo_face.setBig(1,dom_lo.y  );
         Box bx_yhi_face(bx); bx_yhi_face.setSmall(1,dom_hi.y+1); bx_yhi_face.setBig(1,dom_hi.y+1);
 
-        ParallelFor(
-            // We only set the values on the domain faces themselves if EXT_DIR or outflow
-            remora_boundary::sets_face(bcr.lo(1))
-                ? face_region(bx_ylo_face,bcr.lo(1)) : Box(),
-            ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
-                if (bcr.lo(1) == REMORABCType::ext_dir) {
-                    dest_arr(i,j,k) = bc_extdir_vals_ptr[bccomp+n][1]*mskv(i,j,0);
-                } else if (bcr.lo(1) == REMORABCType::foextrap) {
-                    dest_arr(i,j,k) =  dest_arr(i,dom_lo.y+1,k)*mskv(i,j,0);
-                } else if (bcr.lo(1) == REMORABCType::orlanski_rad) {
-                    Real grad_lo_jp1  = calc_arr(i  ,dom_lo.y+1,k) - calc_arr(i-1,dom_lo.y+1,k);
-                    Real grad_lo_ijp1 = calc_arr(i+1,dom_lo.y+1,k) - calc_arr(i  ,dom_lo.y+1,k);
-                    Real dVdt = calc_arr(i,dom_lo.y+1,k) - dest_arr(i,dom_lo.y+1,k);
-                    Real dVde = dest_arr(i,dom_lo.y+1,k) - dest_arr(i,dom_lo.y+2,k);
-                    if (dVdt*dVde < zero) dVdt = zero;
-                    Real dVdx = (dVdt * (grad_lo_jp1 + grad_lo_ijp1) > zero) ? grad_lo_jp1 : grad_lo_ijp1;
-                    Real cff = std::max(dVdx*dVdx + dVde*dVde, eps);
-                    Real Ce = dVdt * dVde;
-                    dest_arr(i,j,k) = (cff * calc_arr(i,dom_lo.y,k) + Ce * dest_arr(i,dom_lo.y+1,k)) * mskv(i,j,0) / (cff + Ce);
-                }
-            });
-        ParallelFor(
-            remora_boundary::sets_ghost(bcr.lo(1))
-                ? (grow(bx_ylo,IntVect(-1,0,0)) & dest_arr_box) : Box(),
-            ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
-                int jflip = dom_lo.y-j;
-                int inner = (bcr.lo(1) == REMORABCType::foextrap) ? 1 : 0;
-                if (bcr.lo(1) == REMORABCType::ext_dir) {
-                    dest_arr(i,j,k) = bc_extdir_vals_ptr[bccomp+n][1]*mskv(i,j,0);
-                } else if (bcr.lo(1) == REMORABCType::foextrap || bcr.lo(1) == REMORABCType::clamped ||
-                        bcr.lo(1) == REMORABCType::orlanski_rad) {
-                    dest_arr(i,j,k) =  dest_arr(i,dom_lo.y+inner,k)*mskv(i,j,0);
-                } else if (bcr.lo(1) == REMORABCType::reflect_even) {
-                    dest_arr(i,j,k) =  dest_arr(i,jflip,k)*mskv(i,j,0);
-                } else if (bcr.lo(1) == REMORABCType::reflect_odd) {
-                    dest_arr(i,j,k) = -dest_arr(i,jflip,k)*mskv(i,j,0);
-                }
-            });
-        ParallelFor(
-            // We only set the values on the domain faces themselves if EXT_DIR or outflow
-            remora_boundary::sets_face(bcr.hi(1))
-                ? face_region(bx_yhi_face,bcr.hi(1)) : Box(),
-            ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
-                if (bcr.hi(1) == REMORABCType::ext_dir) {
-                    dest_arr(i,j,k) = bc_extdir_vals_ptr[bccomp+n][4]*mskv(i,j,0);
-                } else if (bcr.hi(1) == REMORABCType::foextrap) {
-                    dest_arr(i,j,k) =  dest_arr(i,dom_hi.y,k)*mskv(i,j,0);
-                 } else if (bcr.hi(1) == REMORABCType::orlanski_rad) {
-                    Real grad_hi      = calc_arr(i  ,dom_hi.y  ,k) - calc_arr(i-1,dom_hi.y  ,k);
-                    Real grad_hi_ip1  = calc_arr(i+1,dom_hi.y  ,k) - calc_arr(i  ,dom_hi.y  ,k);
-                    Real dVdt = calc_arr(i,dom_hi.y,k) - dest_arr(i,dom_hi.y  ,k);
-                    Real dVde = dest_arr(i,dom_hi.y,k) - dest_arr(i,dom_hi.y-1,k);
-                    if (dVdt*dVde < zero) dVdt = zero;
-                    Real dVdx = (dVdt * (grad_hi + grad_hi_ip1) > zero) ? grad_hi : grad_hi_ip1;
-                    Real cff = std::max(dVdx*dVdx + dVde*dVde, eps);
-                    Real Ce = dVdt * dVde;
-                    dest_arr(i,j,k) = (cff * calc_arr(i,dom_hi.y+1,k) + Ce * dest_arr(i,dom_hi.y,k)) * mskv(i,j,0) / (cff + Ce);
-                }
-            });
-        ParallelFor(
-            remora_boundary::sets_ghost(bcr.hi(1))
-                ? (grow(bx_yhi,IntVect(-1,0,0)) & dest_arr_box) : Box(),
-            ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
-                 int jflip =  2*(dom_hi.y + 1) - j;
-                 int inner = (bcr.hi(1) == REMORABCType::foextrap) ? 1 : 0;
-                 if (bcr.hi(1) == REMORABCType::ext_dir) {
-                     dest_arr(i,j,k) = bc_extdir_vals_ptr[bccomp+n][4]*mskv(i,j,0);
-                 } else if (bcr.hi(1) == REMORABCType::foextrap || bcr.hi(1) == REMORABCType::clamped ||
-                         bcr.hi(1) == REMORABCType::orlanski_rad) {
-                     dest_arr(i,j,k) =  dest_arr(i,dom_hi.y+1-inner,k)*mskv(i,j,0);
-                 } else if (bcr.hi(1) == REMORABCType::reflect_even) {
-                     dest_arr(i,j,k) =  dest_arr(i,jflip,k)*mskv(i,j,0);
-                 } else if (bcr.hi(1) == REMORABCType::reflect_odd) {
-                     dest_arr(i,j,k) = -dest_arr(i,jflip,k)*mskv(i,j,0);
-                }
-            });
+#ifdef AMREX_USE_GPU
+        if (Gpu::inLaunchRegion() && bcr.lo(1) == REMORABCType::ext_dir
+            && bcr.hi(1) == REMORABCType::ext_dir) {
+            remora_boundary::prescribed_normal<1>(
+                face_region(bx_ylo_face,bcr.lo(1)), grow(bx_ylo,IntVect(-1,0,0)) & dest_arr_box,
+                face_region(bx_yhi_face,bcr.hi(1)), grow(bx_yhi,IntVect(-1,0,0)) & dest_arr_box,
+                dest_arr, mskv, bc_extdir_vals_ptr + bccomp);
+        } else
+#endif
+        {
+            ParallelFor(
+                // We only set the values on the domain faces themselves if EXT_DIR or outflow
+                remora_boundary::sets_face(bcr.lo(1))
+                    ? face_region(bx_ylo_face,bcr.lo(1)) : Box(),
+                ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
+                    if (bcr.lo(1) == REMORABCType::ext_dir) {
+                        dest_arr(i,j,k) = bc_extdir_vals_ptr[bccomp+n][1]*mskv(i,j,0);
+                    } else if (bcr.lo(1) == REMORABCType::foextrap) {
+                        dest_arr(i,j,k) =  dest_arr(i,dom_lo.y+1,k)*mskv(i,j,0);
+                    } else if (bcr.lo(1) == REMORABCType::orlanski_rad) {
+                        Real grad_lo_jp1  = calc_arr(i  ,dom_lo.y+1,k) - calc_arr(i-1,dom_lo.y+1,k);
+                        Real grad_lo_ijp1 = calc_arr(i+1,dom_lo.y+1,k) - calc_arr(i  ,dom_lo.y+1,k);
+                        Real dVdt = calc_arr(i,dom_lo.y+1,k) - dest_arr(i,dom_lo.y+1,k);
+                        Real dVde = dest_arr(i,dom_lo.y+1,k) - dest_arr(i,dom_lo.y+2,k);
+                        if (dVdt*dVde < zero) dVdt = zero;
+                        Real dVdx = (dVdt * (grad_lo_jp1 + grad_lo_ijp1) > zero) ? grad_lo_jp1 : grad_lo_ijp1;
+                        Real cff = std::max(dVdx*dVdx + dVde*dVde, eps);
+                        Real Ce = dVdt * dVde;
+                        dest_arr(i,j,k) = (cff * calc_arr(i,dom_lo.y,k) + Ce * dest_arr(i,dom_lo.y+1,k)) * mskv(i,j,0) / (cff + Ce);
+                    }
+                });
+            ParallelFor(
+                remora_boundary::sets_ghost(bcr.lo(1))
+                    ? (grow(bx_ylo,IntVect(-1,0,0)) & dest_arr_box) : Box(),
+                ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
+                    int jflip = dom_lo.y-j;
+                    int inner = (bcr.lo(1) == REMORABCType::foextrap) ? 1 : 0;
+                    if (bcr.lo(1) == REMORABCType::ext_dir) {
+                        dest_arr(i,j,k) = bc_extdir_vals_ptr[bccomp+n][1]*mskv(i,j,0);
+                    } else if (bcr.lo(1) == REMORABCType::foextrap || bcr.lo(1) == REMORABCType::clamped ||
+                            bcr.lo(1) == REMORABCType::orlanski_rad) {
+                        dest_arr(i,j,k) =  dest_arr(i,dom_lo.y+inner,k)*mskv(i,j,0);
+                    } else if (bcr.lo(1) == REMORABCType::reflect_even) {
+                        dest_arr(i,j,k) =  dest_arr(i,jflip,k)*mskv(i,j,0);
+                    } else if (bcr.lo(1) == REMORABCType::reflect_odd) {
+                        dest_arr(i,j,k) = -dest_arr(i,jflip,k)*mskv(i,j,0);
+                    }
+                });
+            ParallelFor(
+                // We only set the values on the domain faces themselves if EXT_DIR or outflow
+                remora_boundary::sets_face(bcr.hi(1))
+                    ? face_region(bx_yhi_face,bcr.hi(1)) : Box(),
+                ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
+                    if (bcr.hi(1) == REMORABCType::ext_dir) {
+                        dest_arr(i,j,k) = bc_extdir_vals_ptr[bccomp+n][4]*mskv(i,j,0);
+                    } else if (bcr.hi(1) == REMORABCType::foextrap) {
+                        dest_arr(i,j,k) =  dest_arr(i,dom_hi.y,k)*mskv(i,j,0);
+                     } else if (bcr.hi(1) == REMORABCType::orlanski_rad) {
+                        Real grad_hi      = calc_arr(i  ,dom_hi.y  ,k) - calc_arr(i-1,dom_hi.y  ,k);
+                        Real grad_hi_ip1  = calc_arr(i+1,dom_hi.y  ,k) - calc_arr(i  ,dom_hi.y  ,k);
+                        Real dVdt = calc_arr(i,dom_hi.y,k) - dest_arr(i,dom_hi.y  ,k);
+                        Real dVde = dest_arr(i,dom_hi.y,k) - dest_arr(i,dom_hi.y-1,k);
+                        if (dVdt*dVde < zero) dVdt = zero;
+                        Real dVdx = (dVdt * (grad_hi + grad_hi_ip1) > zero) ? grad_hi : grad_hi_ip1;
+                        Real cff = std::max(dVdx*dVdx + dVde*dVde, eps);
+                        Real Ce = dVdt * dVde;
+                        dest_arr(i,j,k) = (cff * calc_arr(i,dom_hi.y+1,k) + Ce * dest_arr(i,dom_hi.y,k)) * mskv(i,j,0) / (cff + Ce);
+                    }
+                });
+            ParallelFor(
+                remora_boundary::sets_ghost(bcr.hi(1))
+                    ? (grow(bx_yhi,IntVect(-1,0,0)) & dest_arr_box) : Box(),
+                ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
+                     int jflip =  2*(dom_hi.y + 1) - j;
+                     int inner = (bcr.hi(1) == REMORABCType::foextrap) ? 1 : 0;
+                     if (bcr.hi(1) == REMORABCType::ext_dir) {
+                         dest_arr(i,j,k) = bc_extdir_vals_ptr[bccomp+n][4]*mskv(i,j,0);
+                     } else if (bcr.hi(1) == REMORABCType::foextrap || bcr.hi(1) == REMORABCType::clamped ||
+                             bcr.hi(1) == REMORABCType::orlanski_rad) {
+                         dest_arr(i,j,k) =  dest_arr(i,dom_hi.y+1-inner,k)*mskv(i,j,0);
+                     } else if (bcr.hi(1) == REMORABCType::reflect_even) {
+                         dest_arr(i,j,k) =  dest_arr(i,jflip,k)*mskv(i,j,0);
+                     } else if (bcr.hi(1) == REMORABCType::reflect_odd) {
+                         dest_arr(i,j,k) = -dest_arr(i,jflip,k)*mskv(i,j,0);
+                    }
+                });
+        }
     }
 
     {
