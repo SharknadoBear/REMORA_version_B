@@ -85,8 +85,9 @@ bool fill_interior_ghosts (MultiFab& dst, const MultiFab& fine, int comp, int nc
         || cg.isAnyPeriodic() || fg.isAnyPeriodic() || ratio[2] != 1
         || fine.boxArray().size() != 1 || cmf[0]->boxArray().size() != 1
         || cmf[1]->boxArray() != cmf[0]->boxArray() || dst.boxArray() != fine.boxArray()
-        || comp != 0 || nc != dst.nComp() || fine.nComp() != nc
-        || cmf[0]->nComp() != nc || cmf[1]->nComp() != nc) {
+        || comp < 0 || nc <= 0 || comp + nc > dst.nComp()
+        || fine.nComp() != dst.nComp() || cmf[0]->nComp() != dst.nComp()
+        || cmf[1]->nComp() != dst.nComp()) {
         return false;
     }
     const Box valid = fine.boxArray()[0];
@@ -94,6 +95,9 @@ bool fill_interior_ghosts (MultiFab& dst, const MultiFab& fine, int comp, int nc
     const bool cell = valid.cellCentered();
     const bool zface = valid.ixType() == IndexType(IntVect(0,0,1));
     const bool side = !cell && !zface;
+    // A vertical-face fill can address a subset of the mixing coefficients.
+    // Offset the array views together, leaving every other component untouched.
+    if (!zface && (comp != 0 || nc != dst.nComp())) { return false; }
     const auto& ng = fine.nGrowVect();
     if (ng[0] <= 0 || ng[1] <= 0 || ng != dst.nGrowVect()
         || (cell && (mapper != &cell_cons_interp || nc > 3))
@@ -121,17 +125,17 @@ bool fill_interior_ghosts (MultiFab& dst, const MultiFab& fine, int comp, int nc
         || !dom.contains(amrex::enclosedCells(donor))) { return false; }
 
     BL_PROFILE("REMORA::fill_interior_ghosts()");
-    const auto src = fine.const_array(0);
-    const auto dest = dst.array(0);
+    const auto src = fine.const_array(0,comp);
+    const auto dest = dst.array(0,comp);
     const bool blend = time != ct[0] && time != ct[1] && !amrex::almostEqual(ct[0],ct[1]);
-    auto coarse = cmf[time != ct[0] && time == ct[1] ? 1 : 0]->const_array(0);
+    auto coarse = cmf[time != ct[0] && time == ct[1] ? 1 : 0]->const_array(0,comp);
     FArrayBox interp;
     if (blend) {
         // Same weights and evaluation order as FillPatchSingleLevel.
         interp.resize(donor, nc, The_Async_Arena());
         const auto work = interp.array();
-        const auto a = cmf[0]->const_array(0);
-        const auto b = cmf[1]->const_array(0);
+        const auto a = cmf[0]->const_array(0,comp);
+        const auto b = cmf[1]->const_array(0,comp);
         const Real alpha = (ct[1]-time)/(ct[1]-ct[0]);
         const Real beta = (time-ct[0])/(ct[1]-ct[0]);
         ParallelFor(donor,nc,[=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
@@ -503,18 +507,19 @@ void fill_two_levels (MultiFab& mf, Real time, const Vector<MultiFab*>& cmf,
     };
 #ifdef AMREX_USE_GPU
     if (cache_mode > 0 && Gpu::inLaunchRegion()
-        && fmf[0] == &mf && fmf[1] == &mf && comp == 0 && nc == mf.nComp()
+        && fmf[0] == &mf && fmf[1] == &mf
+        && ((comp == 0 && nc == mf.nComp()) || mf.ixType() == IndexType(IntVect(0,0,1)))
         && mf.boxArray().size() == 1 && ParallelDescriptor::NProcs() == 1) {
         const bool check = cache_mode == 2;
         MultiFab test;
         if (check) {
-            test.define(mf.boxArray(),mf.DistributionMap(),nc,mf.nGrowVect());
-            MultiFab::Copy(test,mf,0,0,nc,mf.nGrowVect());
+            test.define(mf.boxArray(),mf.DistributionMap(),mf.nComp(),mf.nGrowVect());
+            MultiFab::Copy(test,mf,0,0,mf.nComp(),mf.nGrowVect());
         }
         if (fill_interior_ghosts(check ? test : mf, mf, comp, nc, cmf, ct, time, cg, fg, ratio, mapper)) {
             if (check) {
                 standard();
-                if (count_bitwise_diff(mf,test,nc,mf.nGrowVect()) != 0) {
+                if (count_bitwise_diff(mf,test,mf.nComp(),mf.nGrowVect()) != 0) {
                     amrex::Abort("Direct ghost interpolation differs from FillPatchTwoLevels");
                 }
             }

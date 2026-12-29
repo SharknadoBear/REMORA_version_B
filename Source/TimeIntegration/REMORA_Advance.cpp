@@ -42,8 +42,9 @@ REMORA::Advance (int lev, Real time, Real dt_lev, int iteration, int ncycle)
     // level counts as exchanged after its boundary conditions (see advance_2d)
     reset_uvbar_exchanged(lev);
 #ifdef AMREX_USE_GPU
-    // The first two pairs fill every time slot, read the boundary data at t_old and
-    // build the interface flux and the ghost bands. The layout, fill time and parent's
+    // The first pair reads the boundary data at t_old and builds the interface
+    // flux and ghost bands. A batched fill can populate all three time slots
+    // immediately. Scalar fills may need the next pair. Layout, fill time and parent
     // registration stay fixed for the rest of this level's fast steps. On one
     // nonperiodic box no same-level exchange can copy a point. Keep the remaining
     // loops in program order on one stream until the 3D advance needs their results.
@@ -58,16 +59,39 @@ REMORA::Advance (int lev, Real time, Real dt_lev, int iteration, int ncycle)
         if (solverChoice.do_rivers || solverChoice.do_m2_clim_nudg) { return false; }
 #endif
         if (lev == 0) { return true; }
-        return cf_2d_fill_cache == 1 && cf_width >= 0 && cf_set_width >= 0
+        const bool replay = cf_2d_fill_cache == 1 && cf_width >= 0 && cf_set_width >= 0
             && !cf_impose_flux && !cf_flux_trend && cf_2d_interior(lev)
             && int(cf_crse_gen.size()) >= lev
             && FPr_ubar[lev-1].CanReplaySet(*vec_ubar[lev], t_old[lev])
             && FPr_vbar[lev-1].CanReplaySet(*vec_vbar[lev], t_old[lev]);
+        if (!replay || int(cf_2d_cache.size()) <= lev || int(cf_iface_flux.size()) <= lev) {
+            return false;
+        }
+        if (cf_fill_all_kcomp && (int(cf_band.size()) <= lev
+            || !cf_band[lev][0].matches(*vec_ubar[lev]) || !cf_band[lev][1].matches(*vec_vbar[lev])
+            || !cf_band[lev][2].matches(*vec_zeta[lev]))) { return false; }
+        const auto& flux = cf_iface_flux[lev];
+        const long gen = cf_crse_gen[lev-1];
+        if (!flux.u || !flux.v || gen < 0 || flux.gen != gen || flux.time != t_old[lev]
+            || flux.reg_u != FPr_Dubar[lev-1].RegCount()
+            || flux.reg_v != FPr_Dvbar[lev-1].RegCount()) { return false; }
+        const MultiFab* src[] = {vec_ubar[lev-1].get(), vec_vbar[lev-1].get(),
+            zeta_fill_from_snapshots(lev) ? vec_zeta_crse_old[lev-1].get() : vec_zeta[lev-1].get()};
+        for (int n = 0; n < 3; ++n) {
+            const auto& cache = cf_2d_cache[lev][n];
+            if (!cache.vals || cache.gen.size() != 3) { return false; }
+            for (int k = 0; k < 3; ++k) {
+                if (cache.gen[k] != gen || cache.time[k] != t_old[lev] || cache.src[k] != src[n]) {
+                    return false;
+                }
+            }
+        }
+        return true;
     };
 #endif
     for (int my_iif = 0; my_iif < nfast_counter; my_iif++) {
 #ifdef AMREX_USE_GPU
-        if (my_iif == 2 && my_iif < nfast && local_steps()) {
+        if ((my_iif == 1 || my_iif == 2) && !ordered && my_iif < nfast && local_steps()) {
             Gpu::streamSynchronizeAll();
             single.emplace();
             ordered.emplace();
