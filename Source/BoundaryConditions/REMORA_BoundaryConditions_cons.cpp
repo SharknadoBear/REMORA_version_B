@@ -2,12 +2,26 @@
 #include <REMORA_PhysBCFunct.H>
 
 #include <limits>
+#include <optional>
 
 #include <REMORA_BoundaryCorners.H>
 
 using namespace amrex;
 
 namespace {
+// Pass short boundary records as kernel arguments. Keep the asynchronous
+// array for configurations with more than three components.
+struct BoundaryRecords {
+    GpuArray<BCRec,3> records{};
+    BCRec const* extra = nullptr;
+
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    BCRec const& operator[] (int n) const noexcept
+    {
+        return extra ? extra[n] : records[n];
+    }
+};
+
 /**
  * Whether the y-boundary pass of impose_cons_bcs replaces ghost cell row j of a component with
  * BCRec bc, setting it from a cell inside the domain or from none, without reading the value
@@ -65,10 +79,14 @@ void REMORAPhysBCFunct::impose_cons_bcs (const Array4<Real>& dest_arr, const Box
     // yhi: ori = 4
     // zhi: ori = 5
 
-    // Staged through pinned memory and freed in stream order, so nothing here has to wait
-    // for the kernels below to finish
-    Gpu::AsyncArray<BCRec> bcrs_d(bcrs.data(), ncomp);
-    const amrex::BCRec* bc_ptr = bcrs_d.data();
+    BoundaryRecords bc_ptr;
+    std::optional<Gpu::AsyncArray<BCRec>> bcrs_d;
+    if (ncomp <= 3) {
+        for (int n = 0; n < ncomp; ++n) { bc_ptr.records[n] = bcrs[n]; }
+    } else {
+        bcrs_d.emplace(bcrs.data(), ncomp);
+        bc_ptr.extra = bcrs_d->data();
+    }
     const auto* bc_extdir_vals_ptr = m_bc_extdir_vals_d.data();
 
     GeometryData const& geomdata = m_geom.data();

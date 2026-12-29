@@ -6,6 +6,7 @@
 #include <REMORA_BoxLocalLoops.H>
 #include <REMORA_MaskPoints.H>
 #include <AMReX_Interp_C.H>
+#include <AMReX_MFInterp_C.H>
 
 #include <optional>
 
@@ -17,12 +18,12 @@ namespace {
 #ifdef AMREX_USE_GPU
 // The four disjoint strips of an aligned, horizontally refined patch.
 // Include the corners in the y strips and leave the full vertical column intact.
-struct FaceBand
+struct GhostBand
 {
     Dim3 lo, hi;
     int nx, ny, gx, gy, side, row;
 
-    FaceBand (const Box& b, int x, int y)
+    GhostBand (const Box& b, int x, int y)
         : lo(amrex::lbound(b)), hi(amrex::ubound(b)),
           nx(b.length(0)), ny(b.length(1)), gx(x), gy(y),
           side(2*gx*ny), row(side+2*gy*(nx+2*gx)) {}
@@ -41,14 +42,44 @@ struct FaceBand
     }
 };
 
-// For a single interior fine box the AMReX solve mask is known: every
-// coarse-aligned face in the valid box is already set, every exterior face
-// needs interpolation. Use AMReX's two face stencils directly, including
-// the valid face next to a normal ghost. Never overwrite a valid face.
-bool fill_interior_faces (MultiFab& dst, const MultiFab& fine, int comp, int nc,
+// On an aligned interior patch, only a ring of coarse slopes is needed.
+// Keep AMReX's component-wise limiter and reconstruction in separate passes.
+void fill_cell_band (const Box& valid, const IntVect& ng, const IntVect& ratio,
+                     int nc, const Box& dom, const Array4<const Real>& coarse,
+                     const Array4<Real>& dest)
+{
+    const int x = (ng[0]+ratio[0]-1)/ratio[0];
+    const int y = (ng[1]+ratio[1]-1)/ratio[1];
+    const Box inner = amrex::coarsen(valid,ratio);
+    const GhostBand first(inner,x,y);
+    const GhostBand second(valid,ng[0],ng[1]);
+    FArrayBox slopes(amrex::grow(inner,IntVect(x,y,0)),3*nc,The_Async_Arena());
+    const auto tmp = slopes.array();
+    const auto ctmp = slopes.const_array();
+    // The donor includes one extra cell, so no slope touches a physical edge.
+    const BCRec interior(BCType::int_dir,BCType::int_dir,BCType::int_dir,
+                         BCType::int_dir,BCType::int_dir,BCType::int_dir);
+    const GpuArray<BCRec,3> bcs{interior,interior,interior};
+    ParallelFor(Long(first.row)*valid.length(2), [=] AMREX_GPU_DEVICE (Long p) {
+        const auto [i,j,k] = first(p);
+        for (int n = 0; n < nc; ++n) {
+            amrex::mf_cell_cons_lin_interp_mcslope(i,j,k,n,tmp,coarse,0,nc,dom,ratio,bcs.data());
+        }
+    });
+    ParallelFor(Long(second.row)*valid.length(2), [=] AMREX_GPU_DEVICE (Long p) {
+        const auto [i,j,k] = second(p);
+        for (int n = 0; n < nc; ++n) {
+            amrex::mf_cell_cons_lin_interp(i,j,k,n,dest,0,ctmp,coarse,0,nc,ratio);
+        }
+    });
+}
+
+// For a single interior fine box the solve mask is known. Fill only ghosts,
+// preserving the adjacent valid faces used in the second interpolation pass.
+bool fill_interior_ghosts (MultiFab& dst, const MultiFab& fine, int comp, int nc,
                           const Vector<MultiFab*>& cmf, const Vector<Real>& ct,
                           Real time, const Geometry& cg, const Geometry& fg,
-                          const IntVect& ratio)
+                          const IntVect& ratio, const Interpolater* mapper)
 {
     if (!Gpu::inLaunchRegion() || Gpu::inNoSyncRegion() || ParallelDescriptor::NProcs() != 1
         || cg.isAnyPeriodic() || fg.isAnyPeriodic() || ratio[2] != 1
@@ -60,27 +91,31 @@ bool fill_interior_faces (MultiFab& dst, const MultiFab& fine, int comp, int nc,
     }
     const Box valid = fine.boxArray()[0];
     const int dir = valid.type(0) == IndexType::NODE ? 0 : 1;
+    const bool cell = valid.cellCentered();
     const auto& ng = fine.nGrowVect();
     if (ng[0] <= 0 || ng[1] <= 0 || ng != dst.nGrowVect()
-        || valid.ixType() != IndexType(dir == 0 ? IntVect(1,0,0) : IntVect(0,1,0))
-        || valid.length(dir) <= 2 || valid.ixType() != cmf[0]->ixType()
+        || (cell && (mapper != &cell_cons_interp || nc > 3))
+        || (!cell && (mapper != &face_cons_linear_interp || valid.length(dir) <= 2
+            || valid.ixType() != IndexType(dir == 0 ? IntVect(1,0,0) : IntVect(0,1,0))))
+        || valid.ixType() != cmf[0]->ixType()
         || !amrex::enclosedCells(valid).coarsenable(ratio)
         || valid.smallEnd(2) != fg.Domain().smallEnd(2)
-        || (valid.length(2) != 1 && valid.length(2) != fg.Domain().length(2))) {
+        || (valid.length(2) != fg.Domain().length(2) && (valid.length(2) != 1 || ng[2] != 0))) {
         return false;
     }
     // Include the two bracketing faces when a ghost width is not a multiple
     // of the refinement ratio. Tangential interpolation uses one extra donor.
     IntVect pad(ng[0],ng[1],0);
-    pad[dir] = ((ng[dir]+ratio[dir]-1)/ratio[dir])*ratio[dir];
+    if (!cell) { pad[dir] = ((ng[dir]+ratio[dir]-1)/ratio[dir])*ratio[dir]; }
     Box outer = amrex::grow(valid,pad);
     Box donor = amrex::coarsen(outer,ratio);
     donor.grow(1-dir,1);
+    if (cell) { donor.grow(dir,1); }
     const Box dom = cg.Domain();
     if (!cmf[0]->boxArray()[0].contains(donor)
         || !dom.contains(amrex::enclosedCells(donor))) { return false; }
 
-    BL_PROFILE("REMORA::fill_interior_faces()");
+    BL_PROFILE("REMORA::fill_interior_ghosts()");
     const auto src = fine.const_array(0);
     const auto dest = dst.array(0);
     const bool blend = time != ct[0] && time != ct[1] && !amrex::almostEqual(ct[0],ct[1]);
@@ -100,13 +135,18 @@ bool fill_interior_faces (MultiFab& dst, const MultiFab& fine, int comp, int nc,
         coarse = interp.const_array();
     }
 
+    if (cell) {
+        fill_cell_band(valid,ng,ratio,nc,dom,coarse,dest);
+        Gpu::streamSynchronize();
+        return true;
+    }
     FArrayBox stage(outer, nc, The_Async_Arena());
     const auto aligned = stage.array();
     // Include one valid face in the normal direction for the second pass.
     Box inside = valid;
     inside.grow(dir,-1);
-    const FaceBand first(inside, pad[0]+(dir==0), pad[1]+(dir==1));
-    const FaceBand second(valid, ng[0], ng[1]);
+    const GhostBand first(inside, pad[0]+(dir==0), pad[1]+(dir==1));
+    const GhostBand second(valid, ng[0], ng[1]);
     ParallelFor(Long(first.row)*valid.length(2), [=] AMREX_GPU_DEVICE (Long p) {
         const auto [i,j,k] = first(p);
         for (int n = 0; n < nc; ++n) {
@@ -444,7 +484,7 @@ void fill_two_levels (MultiFab& mf, Real time, const Vector<MultiFab*>& cmf,
                                   comp, comp, nc, cg, fg, ratio, mapper, bcs, bccomp);
     };
 #ifdef AMREX_USE_GPU
-    if (cache_mode > 0 && mapper == &face_cons_linear_interp && Gpu::inLaunchRegion()
+    if (cache_mode > 0 && Gpu::inLaunchRegion()
         && fmf[0] == &mf && fmf[1] == &mf && comp == 0 && nc == mf.nComp()
         && mf.boxArray().size() == 1 && ParallelDescriptor::NProcs() == 1) {
         const bool check = cache_mode == 2;
@@ -453,11 +493,11 @@ void fill_two_levels (MultiFab& mf, Real time, const Vector<MultiFab*>& cmf,
             test.define(mf.boxArray(),mf.DistributionMap(),nc,mf.nGrowVect());
             MultiFab::Copy(test,mf,0,0,nc,mf.nGrowVect());
         }
-        if (fill_interior_faces(check ? test : mf, mf, comp, nc, cmf, ct, time, cg, fg, ratio)) {
+        if (fill_interior_ghosts(check ? test : mf, mf, comp, nc, cmf, ct, time, cg, fg, ratio, mapper)) {
             if (check) {
                 standard();
                 if (count_bitwise_diff(mf,test,nc,mf.nGrowVect()) != 0) {
-                    amrex::Abort("Direct face interpolation differs from FillPatchTwoLevels");
+                    amrex::Abort("Direct ghost interpolation differs from FillPatchTwoLevels");
                 }
             }
             return;
@@ -770,9 +810,8 @@ REMORA::FillPatch (int lev, Real time, MultiFab& mf_to_fill, Vector<MultiFab*> c
                 && (cf_cache_slot == 2 ||
                     (cf_cache_slot == 0 && FPr_ubar[lev-1].CanReplaySet(mf_to_fill, time)) ||
                     (cf_cache_slot == 1 && FPr_vbar[lev-1].CanReplaySet(mf_to_fill, time)))) {
-                if (mapper != &face_cons_linear_interp ||
-                    !fill_interior_faces(*cache->vals, mf_to_fill, 0, 3, cmf, ctime, time,
-                                         geom[lev-1], geom[lev], refRatio(lev-1))) {
+                if (!fill_interior_ghosts(*cache->vals, mf_to_fill, 0, 3, cmf, ctime, time,
+                                          geom[lev-1], geom[lev], refRatio(lev-1), mapper)) {
                     const Vector<BCRec> bcs(3, domain_bcs_type[bccomp]);
                     amrex::FillPatchTwoLevels(*cache->vals, mf_to_fill.nGrowVect(), IntVect(0),
                                               time, cmf, ctime, fmf, ftime, 0, 0, 3,
