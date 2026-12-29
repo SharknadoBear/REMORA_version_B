@@ -2,7 +2,9 @@
 #include <REMORA_BoxLocalLoops.H>
 #include <REMORA_MaskPoints.H>
 
+#include <cmath>
 #include <optional>
+#include <type_traits>
 
 using namespace amrex;
 
@@ -205,9 +207,9 @@ struct FreeSurfaceAndFluxes : ScratchFields
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
     Real pmn (int i, int j, int k) const noexcept { return metr(i,j,k,MetricR::pmn); }
 
-    template <class T1, class T2>
+    template <bool Tiled = false, class T1, class T2>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    void zeta_step (int i, int j, T1 sch, T2 store_direct) const noexcept
+    void zeta_step (int i, int j, T1 sch, T2 store_direct, bool save = true) const noexcept
     {
         Real rhs_zeta = zero;
         Real zeta_new, zw;
@@ -231,7 +233,12 @@ struct FreeSurfaceAndFluxes : ScratchFields
                             zcff2*rzeta(i,j,0,kstp)-
                             zcff3*rzeta(i,j,0,ptsk));
             zeta_new *= mskr(i,j,0);
-            zw = zcff5*zeta_new+zcff4*zeta(i,j,0,krhs);
+            // Keep the separate kernel's rounding of the second product.
+            if constexpr (Tiled) {
+                zw = std::fma(zcff5, zeta_new, zcff4*zeta(i,j,0,krhs));
+            } else {
+                zw = zcff5*zeta_new+zcff4*zeta(i,j,0,krhs);
+            }
         }
         Dnew(i,j,0) = zeta_new+h(i,j,0);
         zwrk(i,j,0) = zw;
@@ -240,6 +247,7 @@ struct FreeSurfaceAndFluxes : ScratchFields
         gzeta2(i,j,0) = gz*zw;
         gzetaSA(i,j,0) = zw*(rhoS(i,j,0)-rhoA(i,j,0));
 
+        if (!save) { return; }
         if (store_direct.value) {
             zeta(i,j,0,knew) = zeta_new;
             if (store_rhs) { rzeta(i,j,0,krhs) = rhs_zeta; }
@@ -518,7 +526,7 @@ struct MomentumStep : ScratchFields
     // forcing added, and Dstp = zeta(kstp) + h. If predictor step, load right-side-term
     // into shared arrays for the subsequent corrector step.
     //
-    template <class T1, class T2>
+    template <bool Tiled = false, class T1, class T2>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
     void step_u (int i, int j, Real rhs, T1 am3, T2 is_pred) const noexcept
     {
@@ -530,6 +538,10 @@ struct MomentumStep : ScratchFields
                              cff*(mcff1*rhs+
                                   mcff2*rubar(i,j,0,kstp)-
                                   mcff3*rubar(i,j,0,ptsk)))*Dnew_avg * msku(i,j,0);
+        } else if constexpr (Tiled) {
+            // The original predictor rounds the forcing product before the FMA.
+            ubar(i,j,0,knew) = std::fma(ubar(i,j,0,kstp), Dstp_sum, cff*mcff1*rhs)
+                              * Dnew_avg * msku(i,j,0);
         } else {
             ubar(i,j,0,knew)=(ubar(i,j,0,kstp)*Dstp_sum+
                               cff*mcff1*rhs)*Dnew_avg * msku(i,j,0);
@@ -539,7 +551,7 @@ struct MomentumStep : ScratchFields
         }
     }
 
-    template <class T1, class T2>
+    template <bool Tiled = false, class T1, class T2>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
     void step_v (int i, int j, Real rhs, T1 am3, T2 is_pred) const noexcept
     {
@@ -551,6 +563,9 @@ struct MomentumStep : ScratchFields
                              cff*(mcff1*rhs+
                                   mcff2*rvbar(i,j,0,kstp)-
                                   mcff3*rvbar(i,j,0,ptsk)))*Dnew_avg * mskv(i,j,0);
+        } else if constexpr (Tiled) {
+            vbar(i,j,0,knew) = std::fma(vbar(i,j,0,kstp), Dstp_sum, cff*mcff1*rhs)
+                              * Dnew_avg * mskv(i,j,0);
         } else {
             vbar(i,j,0,knew)=(vbar(i,j,0,kstp)*Dstp_sum+
                               cff*mcff1*rhs)*Dnew_avg * mskv(i,j,0);
@@ -1034,8 +1049,117 @@ REMORA::advance_2d (int lev,
         // from the cell tile box, because a nodal tile box includes the high face only on a
         // box's last tile, and every tile's right-hand side reads the psi points on its high
         // edge.
+        MomentumStep ms;
+        ms.scr = mf.array(mfi);
+        ms.h = h;
+        ms.rhoA = mf_rhoA->const_array(mfi);
+        ms.fcor = mf_fcor->const_array(mfi);
+        ms.pm = mf_pm->const_array(mfi);
+        ms.pn = mf_pn->const_array(mfi);
+        ms.metr = vec_metric_r[lev]->const_array(mfi);
+        ms.metu = vec_metric_u[lev]->const_array(mfi);
+        ms.metv = vec_metric_v[lev]->const_array(mfi);
+        ms.msku = mf_msku->const_array(mfi);
+        ms.mskv = mf_mskv->const_array(mfi);
+        ms.flx = flx;
+        ms.zeta = zeta;
+        ms.rufrc = rufrc;
+        ms.rvfrc = rvfrc;
+        ms.ubar = ubar;
+        ms.vbar = vbar;
+        ms.rubar = mf_rubar->array(mfi);
+        ms.rvbar = mf_rvbar->array(mfi);
+        ms.g_half = g_half;
+        ms.mcff1 = mcff1;
+        ms.mcff2 = mcff2;
+        ms.mcff3 = mcff3;
+        ms.krhs = krhs;
+        ms.kstp = kstp;
+        ms.knew = knew;
+        ms.ptsk = ptsk;
+
+        const int am3_opt = (scheme == adams_moulton) ? 1 : 0;
+
+#ifdef AMREX_USE_GPU
+        bool nudge = false;
+#ifdef REMORA_USE_NETCDF
+        nudge = solverChoice.do_m2_clim_nudg;
+#endif
+#endif
+
         const Box rbx = grow(bxD,IntVect(1,1,0));
         const Box pbx = growHi(growHi(bxD,0,1),1,1);
+#ifdef AMREX_USE_CUDA
+        // In a predictor or corrector without intervening coupling or nudging,
+        // the only dependency between these two stencils is the scratch and
+        // flux data. Recompute their one-cell overlap in each block, keeping
+        // the 15 temporary planes in shared memory. Each output, including the
+        // ghost ring of zeta, has one owner. Neither stencil reads knew.
+        if (Gpu::inLaunchRegion() && std::is_same_v<Real,double> && direct
+            && couple == couple_none && !nudge
+            && scheme != first_step && use_cor && use_curv && upstream3
+            && knew != kstp && knew != krhs && tbxp1D == rbx) {
+            constexpr int nx = 32;
+            constexpr int ny = 8;
+            constexpr int threads = nx * ny;
+            const int blocks_x = (bxD.length(0) + nx - 2) / (nx - 2);
+            const int blocks_y = (bxD.length(1) + ny - 2) / (ny - 2);
+            const Dim3 lo = amrex::lbound(bxD);
+            const Dim3 hi = amrex::ubound(bxD);
+            AnyCTO(TypeList<CompileTimeOptions<leapfrog,adams_moulton>>{}, {scheme},
+            [&] (auto const& f) { amrex::launch<threads>(blocks_x * blocks_y, Gpu::gpuStream(), f); },
+            [=] AMREX_GPU_DEVICE (auto sch) noexcept
+            {
+                __shared__ Real temp[threads * (rhs_ubar_comp + n_flux_comps)];
+                const int tx = threadIdx.x % nx;
+                const int ty = threadIdx.x / nx;
+                const int block = static_cast<int>(blockIdx.x);
+                const int x0 = lo.x + (block % blocks_x) * (nx - 2) - 1;
+                const int y0 = lo.y + (block / blocks_x) * (ny - 2) - 1;
+                const int i = x0 + tx;
+                const int j = y0 + ty;
+                const Dim3 first{x0, y0, 0};
+                const Dim3 end{x0 + nx, y0 + ny, 1};
+                auto s = fs;
+                s.scr = Array4<Real>(temp, first, end, rhs_ubar_comp);
+                s.flx = Array4<Real>(temp + threads * rhs_ubar_comp, first, end, n_flux_comps);
+                constexpr std::integral_constant<int,1> on{};
+                if (i <= hi.x + 1 && j <= hi.y + 1) {
+                    const bool save = (tx > 0 || i < lo.x) && tx < nx - 1
+                                   && (ty > 0 || j < lo.y) && ty < ny - 1;
+                    s.zeta_step<true>(i, j, sch, on, save);
+                    if (j >= lo.y && j <= hi.y) { s.adv_u_rho(i, j, on); }
+                    if (i >= lo.x && i <= hi.x) { s.adv_v_rho(i, j, on); }
+                    s.visc_rho(i, j);
+                    s.curv_rho(i, j);
+                    if (i >= lo.x && j >= lo.y) {
+                        s.adv_u_psi(i, j, on);
+                        s.adv_v_psi(i, j, on);
+                        s.visc_psi(i, j);
+                    }
+                }
+                __syncthreads();
+                if (tx > 0 && tx < nx - 1 && ty > 0 && ty < ny - 1) {
+                    auto m = ms;
+                    m.scr = s.scr;
+                    m.flx = s.flx;
+                    constexpr std::integral_constant<int,decltype(sch)::value == adams_moulton> am3{};
+                    constexpr std::integral_constant<int,decltype(sch)::value == leapfrog> is_pred{};
+                    if (i <= hi.x+1 && j <= hi.y) {
+                        Real rhs = m.rhs_u_more(i, j, m.rhs_u_pgadv(i, j), on, on);
+                        rhs += m.rufrc(i,j,0);
+                        m.step_u<true>(i, j, rhs, am3, is_pred);
+                    }
+                    if (i <= hi.x && j <= hi.y+1) {
+                        Real rhs = m.rhs_v_more(i, j, m.rhs_v_pgadv(i, j), on, on);
+                        rhs += m.rvfrc(i,j,0);
+                        m.step_v<true>(i, j, rhs, am3, is_pred);
+                    }
+                }
+            });
+            continue;
+        }
+#endif
 
 #ifdef AMREX_USE_GPU
         if (Gpu::inLaunchRegion()) {
@@ -1111,42 +1235,7 @@ REMORA::advance_2d (int lev,
             }
         }
 
-        MomentumStep ms;
-        ms.scr = mf.array(mfi);
-        ms.h = h;
-        ms.rhoA = mf_rhoA->const_array(mfi);
-        ms.fcor = mf_fcor->const_array(mfi);
-        ms.pm = mf_pm->const_array(mfi);
-        ms.pn = mf_pn->const_array(mfi);
-        ms.metr = vec_metric_r[lev]->const_array(mfi);
-        ms.metu = vec_metric_u[lev]->const_array(mfi);
-        ms.metv = vec_metric_v[lev]->const_array(mfi);
-        ms.msku = mf_msku->const_array(mfi);
-        ms.mskv = mf_mskv->const_array(mfi);
-        ms.flx = flx;
-        ms.zeta = zeta;
-        ms.rufrc = rufrc;
-        ms.rvfrc = rvfrc;
-        ms.ubar = ubar;
-        ms.vbar = vbar;
-        ms.rubar = mf_rubar->array(mfi);
-        ms.rvbar = mf_rvbar->array(mfi);
-        ms.g_half = g_half;
-        ms.mcff1 = mcff1;
-        ms.mcff2 = mcff2;
-        ms.mcff3 = mcff3;
-        ms.krhs = krhs;
-        ms.kstp = kstp;
-        ms.knew = knew;
-        ms.ptsk = ptsk;
-
-        const int am3_opt = (scheme == adams_moulton) ? 1 : 0;
-
 #ifdef AMREX_USE_GPU
-        bool nudge = false;
-#ifdef REMORA_USE_NETCDF
-        nudge = solverChoice.do_m2_clim_nudg;
-#endif
         if (Gpu::inLaunchRegion() && couple == couple_none && !nudge) {
             // Without the coupling step or nudging, which change the right-hand side between
             // its terms and the time step, each face runs through all of it in one kernel, the
