@@ -23,6 +23,7 @@ CEXE_sources += REMORA_FillPatch.cpp
 CEXE_sources += REMORA_FillPatcher.cpp
 
 CEXE_sources += REMORA_PhysBCFunct.cpp
+CEXE_headers += REMORA_BoundaryCorners.H
 CEXE_headers += REMORA_PhysBCFunct.H
 
 CEXE_headers += REMORA_FillPatcher.H

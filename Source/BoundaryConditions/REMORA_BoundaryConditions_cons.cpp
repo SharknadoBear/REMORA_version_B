@@ -3,6 +3,8 @@
 
 #include <limits>
 
+#include <REMORA_BoundaryCorners.H>
+
 using namespace amrex;
 
 namespace {
@@ -85,8 +87,16 @@ void REMORAPhysBCFunct::impose_cons_bcs (const Array4<Real>& dest_arr, const Box
     int icomp_calc = (bccomp == BCVars::zeta_bc(m_ncons)) ? 0 : icomp;
 
     Box dest_arr_box = Box(dest_arr);
-    // First do all ext_dir bcs
-    if (!is_periodic_in_x)
+    // The first pass writes only external values and radiation conditions.
+    const auto first_pass = [&] (int dir) {
+        for (const auto& bc : bcrs) {
+            if (bc.lo(dir) == REMORABCType::ext_dir || bc.hi(dir) == REMORABCType::ext_dir
+                || bc.lo(dir) == REMORABCType::orlanski_rad
+                || bc.hi(dir) == REMORABCType::orlanski_rad) { return true; }
+        }
+        return false;
+    };
+    if (!is_periodic_in_x && first_pass(0))
     {
         Box bx_xlo(bx);  bx_xlo.setBig  (0,dom_lo.x-1);
         bx_xlo.setSmall(1,std::max(valid_bx.smallEnd(1)-1,dom_lo.y));  bx_xlo.setBig(1,std::min(valid_bx.bigEnd(1)+1,dom_hi.y));
@@ -126,7 +136,7 @@ void REMORAPhysBCFunct::impose_cons_bcs (const Array4<Real>& dest_arr, const Box
         );
     }
 
-    if (!is_periodic_in_y)
+    if (!is_periodic_in_y && first_pass(1))
     {
         Box bx_ylo(bx);  bx_ylo.setBig  (1,dom_lo.y-1);
         bx_ylo.setSmall(0,std::max(valid_bx.smallEnd(0)-1,dom_lo.x)); bx_ylo.setBig(0,std::min(valid_bx.bigEnd(0)+1,dom_hi.x));
@@ -346,54 +356,20 @@ void REMORAPhysBCFunct::impose_cons_bcs (const Array4<Real>& dest_arr, const Box
         }
     }
     if ((!is_periodic_in_x && !is_periodic_in_y) or bccomp == BCVars::foextrap_bc(m_ncons)) {
-        // If we've applied boundary conditions to either side, update the corner
-        if (!xlo_ylo.isEmpty()) {
-            ParallelFor(xlo_ylo & dest_arr_box, ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n)
-            {
-                if (!(bc_ptr[n].lo(0) == REMORABCType::clamped || bc_ptr[n].lo(0) == REMORABCType::flather ||
-                      bc_ptr[n].lo(0) == REMORABCType::chapman || bc_ptr[n].lo(0) == REMORABCType::orlanski_rad_nudge)
-                 && !(bc_ptr[n].lo(1) == REMORABCType::clamped || bc_ptr[n].lo(1) == REMORABCType::flather ||
-                      bc_ptr[n].lo(1) == REMORABCType::chapman || bc_ptr[n].lo(1) == REMORABCType::orlanski_rad_nudge)) {
-                    dest_arr(i,j,k,icomp+n) = Real(0.5) * (dest_arr(i,dom_lo.y,k,icomp+n)
-                                                    + dest_arr(dom_lo.x,j,k,icomp+n));
-                }
-            });
-        }
-        if (!xlo_yhi.isEmpty()) {
-            ParallelFor(xlo_yhi & dest_arr_box, ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n)
-            {
-                if (!(bc_ptr[n].lo(0) == REMORABCType::clamped || bc_ptr[n].lo(0) == REMORABCType::flather ||
-                      bc_ptr[n].lo(0) == REMORABCType::chapman || bc_ptr[n].lo(0) == REMORABCType::orlanski_rad_nudge)
-                 && !(bc_ptr[n].hi(1) == REMORABCType::clamped || bc_ptr[n].hi(1) == REMORABCType::flather ||
-                      bc_ptr[n].hi(1) == REMORABCType::chapman || bc_ptr[n].hi(1) == REMORABCType::orlanski_rad_nudge)) {
-                    dest_arr(i,j,k,icomp+n) = Real(0.5) * (dest_arr(i,dom_hi.y,k,icomp+n)
-                                                    + dest_arr(dom_lo.x,j,k,icomp+n));
-                }
-            });
-        }
-        if (!xhi_ylo.isEmpty()) {
-            ParallelFor(xhi_ylo & dest_arr_box, ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n)
-            {
-                if (!(bc_ptr[n].hi(0) == REMORABCType::clamped || bc_ptr[n].hi(0) == REMORABCType::flather ||
-                      bc_ptr[n].hi(0) == REMORABCType::chapman || bc_ptr[n].hi(0) == REMORABCType::orlanski_rad_nudge)
-                 && !(bc_ptr[n].lo(1) == REMORABCType::clamped || bc_ptr[n].lo(1) == REMORABCType::flather ||
-                      bc_ptr[n].lo(1) == REMORABCType::chapman || bc_ptr[n].lo(1) == REMORABCType::orlanski_rad_nudge)) {
-                    dest_arr(i,j,k,icomp+n) = Real(0.5) * (dest_arr(i,dom_lo.y,k,icomp+n)
-                                                     + dest_arr(dom_hi.x,j,k,icomp+n));
-                }
-            });
-        }
-        if (!xhi_yhi.isEmpty()) {
-            ParallelFor(xhi_yhi & dest_arr_box, ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n)
-            {
-                if (!(bc_ptr[n].hi(0) == REMORABCType::clamped || bc_ptr[n].hi(0) == REMORABCType::flather ||
-                      bc_ptr[n].hi(0) == REMORABCType::chapman || bc_ptr[n].hi(0) == REMORABCType::orlanski_rad_nudge)
-                 && !(bc_ptr[n].hi(1) == REMORABCType::clamped || bc_ptr[n].hi(1) == REMORABCType::flather ||
-                      bc_ptr[n].hi(1) == REMORABCType::chapman || bc_ptr[n].hi(1) == REMORABCType::orlanski_rad_nudge)) {
-                    dest_arr(i,j,k,icomp+n) = Real(0.5) * (dest_arr(i,dom_hi.y,k,icomp+n)
-                                                    + dest_arr(dom_hi.x,j,k,icomp+n));
-                }
-            });
+        // File-driven values take precedence. The type can differ between tracers.
+        const auto local = [] (int type) {
+            return type != REMORABCType::clamped && type != REMORABCType::flather
+                && type != REMORABCType::chapman && type != REMORABCType::orlanski_rad_nudge;
+        };
+        for (int n = 0; n < ncomp; ++n) {
+            const bool west = local(bcrs[n].lo(0)), east = local(bcrs[n].hi(0));
+            const bool south = local(bcrs[n].lo(1)), north = local(bcrs[n].hi(1));
+            remora_boundary::fill_corners(Array4<Real>(dest_arr,icomp+n),
+                {(west && south) ? (xlo_ylo & dest_arr_box) : Box(),
+                 (west && north) ? (xlo_yhi & dest_arr_box) : Box(),
+                 (east && south) ? (xhi_ylo & dest_arr_box) : Box(),
+                 (east && north) ? (xhi_yhi & dest_arr_box) : Box()},
+                dom_lo.x, dom_hi.x, dom_lo.y, dom_hi.y);
         }
     }
 }

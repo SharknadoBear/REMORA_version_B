@@ -1,6 +1,8 @@
 #include "AMReX_PhysBCFunct.H"
 #include <REMORA_PhysBCFunct.H>
 
+#include <REMORA_BoundaryCorners.H>
+
 using namespace amrex;
 
 /**
@@ -127,7 +129,9 @@ void REMORAPhysBCFunct::impose_yvel_bcs (const Array4<Real>& dest_arr, const Box
 
         ParallelFor(
             // We only set the values on the domain faces themselves if EXT_DIR or outflow
-            face_region(bx_ylo_face,bcr.lo(1)), ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
+            remora_boundary::sets_face(bcr.lo(1))
+                ? face_region(bx_ylo_face,bcr.lo(1)) : Box(),
+            ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
                 if (bcr.lo(1) == REMORABCType::ext_dir) {
                     dest_arr(i,j,k) = bc_extdir_vals_ptr[bccomp+n][1]*mskv(i,j,0);
                 } else if (bcr.lo(1) == REMORABCType::foextrap) {
@@ -145,7 +149,9 @@ void REMORAPhysBCFunct::impose_yvel_bcs (const Array4<Real>& dest_arr, const Box
                 }
             });
         ParallelFor(
-            grow(bx_ylo,IntVect(-1,0,0)) & dest_arr_box, ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
+            remora_boundary::sets_ghost(bcr.lo(1))
+                ? (grow(bx_ylo,IntVect(-1,0,0)) & dest_arr_box) : Box(),
+            ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
                 int jflip = dom_lo.y-j;
                 int inner = (bcr.lo(1) == REMORABCType::foextrap) ? 1 : 0;
                 if (bcr.lo(1) == REMORABCType::ext_dir) {
@@ -161,7 +167,9 @@ void REMORAPhysBCFunct::impose_yvel_bcs (const Array4<Real>& dest_arr, const Box
             });
         ParallelFor(
             // We only set the values on the domain faces themselves if EXT_DIR or outflow
-            face_region(bx_yhi_face,bcr.hi(1)), ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
+            remora_boundary::sets_face(bcr.hi(1))
+                ? face_region(bx_yhi_face,bcr.hi(1)) : Box(),
+            ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
                 if (bcr.hi(1) == REMORABCType::ext_dir) {
                     dest_arr(i,j,k) = bc_extdir_vals_ptr[bccomp+n][4]*mskv(i,j,0);
                 } else if (bcr.hi(1) == REMORABCType::foextrap) {
@@ -179,7 +187,9 @@ void REMORAPhysBCFunct::impose_yvel_bcs (const Array4<Real>& dest_arr, const Box
                 }
             });
         ParallelFor(
-            grow(bx_yhi,IntVect(-1,0,0)) & dest_arr_box, ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
+            remora_boundary::sets_ghost(bcr.hi(1))
+                ? (grow(bx_yhi,IntVect(-1,0,0)) & dest_arr_box) : Box(),
+            ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
                  int jflip =  2*(dom_hi.y + 1) - j;
                  int inner = (bcr.hi(1) == REMORABCType::foextrap) ? 1 : 0;
                  if (bcr.hi(1) == REMORABCType::ext_dir) {
@@ -242,29 +252,11 @@ void REMORAPhysBCFunct::impose_yvel_bcs (const Array4<Real>& dest_arr, const Box
         const bool clamp_south = m_domain_bcs_type[bccomp].lo(1) == REMORABCType::clamped;
         const bool clamp_north = m_domain_bcs_type[bccomp].hi(1) == REMORABCType::clamped;
 
-        if (!clamp_west && !clamp_south) {
-            ParallelFor(xlo_ylo & dest_arr_box, [=] AMREX_GPU_DEVICE (int i, int j, int k)
-            {
-                dest_arr(i,j,k) = Real(0.5) * (dest_arr(i,dom_lo.y+1,k) + dest_arr(dom_lo.x,j,k));
-            });
-        }
-        if (!clamp_west && !clamp_north) {
-            ParallelFor(xlo_yhi & dest_arr_box, [=] AMREX_GPU_DEVICE (int i, int j, int k)
-            {
-                dest_arr(i,j,k) = Real(0.5) * (dest_arr(i,dom_hi.y,k) + dest_arr(dom_lo.x,j,k));
-            });
-        }
-        if (!clamp_east && !clamp_south) {
-            ParallelFor(xhi_ylo & dest_arr_box, [=] AMREX_GPU_DEVICE (int i, int j, int k)
-            {
-                dest_arr(i,j,k) = Real(0.5) * (dest_arr(i,dom_lo.y+1,k) + dest_arr(dom_hi.x,j,k));
-            });
-        }
-        if (!clamp_east && !clamp_north) {
-            ParallelFor(xhi_yhi & dest_arr_box, [=] AMREX_GPU_DEVICE (int i, int j, int k)
-            {
-                dest_arr(i,j,k) = Real(0.5) * (dest_arr(i,dom_hi.y,k) + dest_arr(dom_hi.x,j,k));
-            });
-        }
+        remora_boundary::fill_corners(dest_arr,
+            {(!clamp_west && !clamp_south) ? (xlo_ylo & dest_arr_box) : Box(),
+             (!clamp_west && !clamp_north) ? (xlo_yhi & dest_arr_box) : Box(),
+             (!clamp_east && !clamp_south) ? (xhi_ylo & dest_arr_box) : Box(),
+             (!clamp_east && !clamp_north) ? (xhi_yhi & dest_arr_box) : Box()},
+            dom_lo.x, dom_hi.x, dom_lo.y+1, dom_hi.y);
     }
 }

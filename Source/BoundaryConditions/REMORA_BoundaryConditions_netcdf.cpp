@@ -1,6 +1,8 @@
 #include "REMORA.H"
 #include "REMORA_BoundaryInterpMath.H"
 
+#include <REMORA_BoundaryCorners.H>
+
 using namespace amrex;
 
 #ifdef REMORA_USE_NETCDF
@@ -163,11 +165,6 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
             Box ylo_edge = ylo; ylo_edge.setSmall(1,ubound(ylo).y); ylo_edge.setBig(1,ubound(ylo).y);
             Box yhi_edge = yhi; yhi_edge.setSmall(1,lbound(yhi).y); yhi_edge.setBig(1,lbound(yhi).y);
 
-            Box xlo_ghost = xlo; xlo_ghost.setBig(0,ubound(xlo).x-1);
-            Box xhi_ghost = xhi; xhi_ghost.setSmall(0,lbound(xhi).x+1);
-            Box ylo_ghost = ylo; ylo_ghost.setBig(1,ubound(ylo).y-1);
-            Box yhi_ghost = yhi; yhi_ghost.setSmall(1,lbound(yhi).y+1);
-
             const Array4<Real>& dest_arr = mf_to_fill.array(mfi);
             const Array4<const Real>& mask_arr = mf_mask.array(mfi);
             const Array4<const Real>& calc_arr = (!null_mf_calc) ? mf_calc.array(mfi) : Array4<amrex::Real>();
@@ -259,10 +256,10 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         dest_arr(i,j,k,icomp+icomp_to_fill) = (cff * calc_arr(dom_lo.x-1+mf_index_type[0],j,k,icomp+icomp_to_fill_calc) + Cx * dest_arr(dom_lo.x+mf_index_type[0],j,k,icomp+icomp_to_fill)) / (cff+Cx);
                         dest_arr(i,j,k,icomp+icomp_to_fill) = mask_arr(i,j,0) * (dest_arr(dom_lo.x-1+mf_index_type[0],j,k,icomp+icomp_to_fill) + tau * (bry_val - calc_arr(dom_lo.x-1+mf_index_type[0],j,k,icomp+icomp_to_fill_calc)));
                     }
-                });
-                ParallelFor(grow(xlo_ghost,IntVect(0,-1,0)), [=] AMREX_GPU_DEVICE (int i, int j, int k)
-                {
-                    dest_arr(i,j,k,icomp+icomp_to_fill) = dest_arr(ubound(xlo).x,j,k,icomp+icomp_to_fill);
+                    // A single thread owns the edge and its outward strip.
+                    for (int g = xlo.smallEnd(0); g < i; ++g) {
+                        dest_arr(g,j,k,icomp+icomp_to_fill) = dest_arr(i,j,k,icomp+icomp_to_fill);
+                    }
                 });
             }
 
@@ -323,10 +320,10 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         dest_arr(i,j,k,icomp+icomp_to_fill) = (cff * calc_arr(dom_hi.x+1-mf_index_type[0],j,k,icomp+icomp_to_fill_calc) + Cx * dest_arr(dom_hi.x-mf_index_type[0],j,k,icomp+icomp_to_fill)) * mask_arr(i,j,0) / (cff+Cx);
                         dest_arr(i,j,k,icomp+icomp_to_fill) = mask_arr(i,j,0) * (dest_arr(dom_hi.x+1-mf_index_type[0],j,k,icomp+icomp_to_fill) + tau * (bry_val - calc_arr(dom_hi.x+1-mf_index_type[0],j,k,icomp+icomp_to_fill_calc)));
                     }
-                });
-                ParallelFor(grow(xhi_ghost,IntVect(0,-1,0)), [=] AMREX_GPU_DEVICE (int i, int j, int k)
-                {
-                    dest_arr(i,j,k,icomp+icomp_to_fill) = dest_arr(lbound(xhi).x,j,k,icomp+icomp_to_fill);
+                    // A single thread owns the edge and its outward strip.
+                    for (int g = i+1; g <= xhi.bigEnd(0); ++g) {
+                        dest_arr(g,j,k,icomp+icomp_to_fill) = dest_arr(i,j,k,icomp+icomp_to_fill);
+                    }
                 });
             }
 
@@ -387,10 +384,10 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         dest_arr(i,j,k,icomp+icomp_to_fill) = (cff * calc_arr(i,dom_lo.y-1+mf_index_type[1],k,icomp+icomp_to_fill_calc) + Ce * dest_arr(i,dom_lo.y+mf_index_type[1],k,icomp+icomp_to_fill)) / (cff+Ce);
                         dest_arr(i,j,k,icomp+icomp_to_fill) = mask_arr(i,j,0) * (dest_arr(i,dom_lo.y-1+mf_index_type[1],k,icomp+icomp_to_fill) + tau * (bry_val - calc_arr(i,dom_lo.y-1+mf_index_type[1],k,icomp+icomp_to_fill_calc)));
                     }
-                });
-                ParallelFor(grow(ylo_ghost,IntVect(-1,0,0)), [=] AMREX_GPU_DEVICE (int i, int j, int k)
-                {
-                    dest_arr(i,j,k,icomp+icomp_to_fill) = dest_arr(i,ubound(ylo).y,k,icomp+icomp_to_fill);
+                    // A single thread owns the edge and its outward strip.
+                    for (int g = ylo.smallEnd(1); g < j; ++g) {
+                        dest_arr(i,g,k,icomp+icomp_to_fill) = dest_arr(i,j,k,icomp+icomp_to_fill);
+                    }
                 });
             }
 
@@ -451,42 +448,21 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         dest_arr(i,j,k,icomp+icomp_to_fill) = (cff*calc_arr(i,dom_hi.y+1-mf_index_type[1],k,icomp+icomp_to_fill_calc) + Ce*dest_arr(i,dom_hi.y-mf_index_type[1],k,icomp+icomp_to_fill)) * mask_arr(i,j,0) / (cff+Ce);
                         dest_arr(i,j,k,icomp+icomp_to_fill) = mask_arr(i,j,0) * (dest_arr(i,dom_hi.y+1-mf_index_type[1],k,icomp+icomp_to_fill) + tau * (bry_val - calc_arr(i,dom_hi.y+1-mf_index_type[1],k,icomp+icomp_to_fill_calc)));
                     }
-                });
-                ParallelFor(grow(yhi_ghost,IntVect(-1,0,0)), [=] AMREX_GPU_DEVICE (int i, int j, int k)
-                {
-                    dest_arr(i,j,k,icomp+icomp_to_fill) = dest_arr(i,lbound(yhi).y,k,icomp+icomp_to_fill);
+                    // A single thread owns the edge and its outward strip.
+                    for (int g = j+1; g <= yhi.bigEnd(1); ++g) {
+                        dest_arr(i,g,k,icomp+icomp_to_fill) = dest_arr(i,j,k,icomp+icomp_to_fill);
+                    }
                 });
 
             }
-            // If we've applied boundary conditions to either side, update the corner
-            if (!xlo_ylo.isEmpty() && (apply_west || apply_south)) {
-                ParallelFor(xlo_ylo, [=] AMREX_GPU_DEVICE (int i, int j, int k)
-                {
-                    dest_arr(i,j,k,icomp+icomp_to_fill) = Real(0.5) * (dest_arr(i,dom_lo.y+mf_index_type[1],k,icomp+icomp_to_fill)
-                                                               + dest_arr(dom_lo.x+mf_index_type[0],j,k,icomp+icomp_to_fill));
-                });
-            }
-            if (!xlo_yhi.isEmpty() && (apply_west || apply_north)) {
-                ParallelFor(xlo_yhi, [=] AMREX_GPU_DEVICE (int i, int j, int k)
-                {
-                    dest_arr(i,j,k,icomp+icomp_to_fill) = Real(0.5) * (dest_arr(i,dom_hi.y-mf_index_type[1],k,icomp+icomp_to_fill)
-                                                               + dest_arr(dom_lo.x+mf_index_type[0],j,k,icomp+icomp_to_fill));
-                });
-            }
-            if (!xhi_ylo.isEmpty() && (apply_east || apply_south)) {
-                ParallelFor(xhi_ylo, [=] AMREX_GPU_DEVICE (int i, int j, int k)
-                {
-                    dest_arr(i,j,k,icomp+icomp_to_fill) = Real(0.5) * (dest_arr(i,dom_lo.y+mf_index_type[1],k,icomp+icomp_to_fill)
-                                                               + dest_arr(dom_hi.x-mf_index_type[0],j,k,icomp+icomp_to_fill));
-                });
-            }
-            if (!xhi_yhi.isEmpty() && (apply_east || apply_north)) {
-                ParallelFor(xhi_yhi, [=] AMREX_GPU_DEVICE (int i, int j, int k)
-                {
-                    dest_arr(i,j,k,icomp+icomp_to_fill) = Real(0.5) * (dest_arr(i,dom_hi.y-mf_index_type[1],k,icomp+icomp_to_fill)
-                                                               + dest_arr(dom_hi.x-mf_index_type[0],j,k,icomp+icomp_to_fill));
-                });
-            }
+            // Finish the corners after both adjacent sides and all their ghosts.
+            remora_boundary::fill_corners(mf_to_fill.array(mfi,icomp+icomp_to_fill),
+                {(apply_west || apply_south) ? xlo_ylo : Box(),
+                 (apply_west || apply_north) ? xlo_yhi : Box(),
+                 (apply_east || apply_south) ? xhi_ylo : Box(),
+                 (apply_east || apply_north) ? xhi_yhi : Box()},
+                dom_lo.x+mf_index_type[0], dom_hi.x-mf_index_type[0],
+                dom_lo.y+mf_index_type[1], dom_hi.y-mf_index_type[1]);
         } // mfi
     } // icomp
 }
