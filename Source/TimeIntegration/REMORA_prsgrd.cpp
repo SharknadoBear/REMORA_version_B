@@ -15,6 +15,57 @@ Real same_sign_sum (Real a, Real b)
     return amrex::Math::copysign(amrex::Math::abs(a) + amrex::Math::abs(b)
                                  + std::numeric_limits<Real>::min(), a);
 }
+
+#ifdef AMREX_USE_CUDA
+// Density and height slopes at a cell center.
+struct Slopes
+{
+    Real dr, dz;
+};
+
+/** Hydrostatic reconstruction between neighboring centers. Keep the
+ *  contractions of the separate CUDA pressure and face kernels. */
+AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+Real reconstruction (Real r1, Real r0, Real z1, Real z0,
+                     Slopes high, Slopes low) noexcept
+{
+    const Real c12 = one/Real(12.0);
+    const Real dr = std::fma(-c12, high.dr + low.dr, r1-r0);
+    const Real dz = std::fma(-c12, high.dz + low.dz, z1-z0);
+    const Real corr = std::fma(high.dr-low.dr, dz, -(high.dz-low.dz)*dr);
+    return std::fma(r1+r0, z1-z0, -Real(0.2)*corr);
+}
+
+/** Pressure-gradient contribution on a u or v face. The two neighboring
+ *  slopes need three masked differences in the face-normal direction. */
+template <int Dir>
+AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+Real pressure_face (int i, int j, int k, Real half_g,
+                    Array4<Real const> const& rho, Array4<Real const> const& z,
+                    Array4<Real const> const& Hz, Array4<Real const> const& p,
+                    Array4<Real const> const& mask, Array4<Real const> const& length) noexcept
+{
+    constexpr int x = Dir == 0, y = Dir == 1;
+    const auto slope = [] (Real lo, Real hi) noexcept
+    {
+        const Real twice = two*lo*hi;
+        return twice > Real(1.0e-10) ? twice*(one/same_sign_sum(hi,lo)) : zero;
+    };
+    const auto diff = [=] (int a, int b) noexcept -> Slopes
+    {
+        const Real m = mask(a,b,0);
+        return {(rho(a,b,k)-rho(a-x,b-y,k))*m, (z(a,b,k)-z(a-x,b-y,k))*m};
+    };
+    const auto l = diff(i-x,j-y);
+    const auto m = diff(i,j);
+    const auto h = diff(i+x,j+y);
+    const Slopes low{slope(l.dr,m.dr), slope(l.dz,m.dz)};
+    const Slopes high{slope(m.dr,h.dr), slope(m.dz,h.dz)};
+    const Real thick = Real(0.5)*(Hz(i,j,k)+Hz(i-x,j-y,k));
+    const Real value = reconstruction(rho(i,j,k),rho(i-x,j-y,k),z(i,j,k),z(i-x,j-y,k),high,low);
+    return length(i,j,0)*thick*std::fma(-half_g,value,p(i-x,j-y,k)-p(i,j,k));
+}
+#endif
 }
 
 /**
@@ -66,6 +117,57 @@ REMORA::prsgrd (const Box& phi_bx, const Box& phi_gbx,
     Real GRho     = solverChoice.g/solverChoice.rho0;
     Real GRho0    = Real(1000.0) * GRho;
     Real HalfGRho = Real(0.5)    * GRho;
+
+#ifdef AMREX_USE_CUDA
+    if (Gpu::inLaunchRegion() && N >= 1) {
+        // A column needs the current and preceding differences and the
+        // already integrated pressure. Only pressure crosses thread boundaries.
+        FArrayBox pressure(phi_bx, 1, The_Async_Arena());
+        const auto P = pressure.array();
+        ParallelFor(phi_bxD, [=] AMREX_GPU_DEVICE (int i, int j, int)
+        {
+            Real r = rho(i,j,N);
+            Real z = z_r(i,j,N);
+            Real dr = r-rho(i,j,N-1);
+            Real dz = z-z_r(i,j,N-1);
+            const Real surface = z_w(i,j,N+1);
+            const Real anomaly = std::fma(Real(0.5)*dr*(surface-z), one/dz, r);
+            Real p = std::fma(GRho0, surface, GRho*anomaly*(surface-z));
+            P(i,j,N) = p;
+
+            Slopes upper{};
+            for (int k = N; k >= 0; --k) {
+                const Real r0 = rho(i,j,k);
+                const Real z0 = z_r(i,j,k);
+                const Real dr0 = k > 0 ? r0-rho(i,j,k-1) : dr;
+                const Real dz0 = k > 0 ? z0-z_r(i,j,k-1) : dz;
+                const Real cff = two*dr*dr0;
+                const Slopes lower{cff > eps ? cff/same_sign_sum(dr,dr0) : zero,
+                                   two*dz*dz0/(dz+dz0)};
+                if (k < N) {
+                    p = std::fma(HalfGRho, reconstruction(r,r0,z,z0,upper,lower), p);
+                    P(i,j,k) = p;
+                }
+                r = r0;
+                z = z0;
+                dr = dr0;
+                dz = dz0;
+                upper = lower;
+            }
+        });
+        const auto p = pressure.const_array();
+        ParallelFor(utbx, vtbx,
+        [=] AMREX_GPU_DEVICE (int i, int j, int k)
+        {
+            ru(i,j,k,nrhs) = pressure_face<0>(i,j,k,HalfGRho,rho,z_r,Hz,p,msku,on_u);
+        },
+        [=] AMREX_GPU_DEVICE (int i, int j, int k)
+        {
+            rv(i,j,k,nrhs) = pressure_face<1>(i,j,k,HalfGRho,rho,z_r,Hz,p,mskv,om_v);
+        });
+        return;
+    }
+#endif
 
     int ncomp = 0;
     int P_comp = ncomp++;
