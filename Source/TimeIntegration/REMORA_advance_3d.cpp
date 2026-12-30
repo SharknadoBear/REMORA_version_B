@@ -1,5 +1,6 @@
 #include <REMORA.H>
 #include <REMORA_BoxLocalLoops.H>
+#include "REMORA_TracerFluxes.H"
 #include <AMReX_OpenMP.H>
 
 using namespace amrex;
@@ -415,7 +416,39 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
         // rhs_t_3d
         //-----------------------------------------------------------------------
         //
-        for (int i_comp=0; i_comp < ncons; i_comp++)
+        // Both tracers use the same face transports and W. Write each
+        // component of the flux register before the existing coarse and
+        // fine corrections. Rivers still need separate face updates.
+        int paired = 0;
+#ifdef AMREX_USE_CUDA
+        if (ncons >= 2 && !solverChoice.do_rivers && nrhs == 0 && nnew == 0 &&
+            remora_tracer::inline_vertical(N) && std::is_same_v<Real,double>) {
+            paired = 2;
+            const auto old = mf_sstore->const_array(mfi);
+            const auto current = mf_cons.array(mfi);
+            remora_tracer::RefluxFaces reg;
+            if (refluxing) {
+                reg = {fab_fx_reg.array(), fab_fy_reg.array(),
+                       geom[lev].CellSize(0), geom[lev].CellSize(1)};
+            }
+            FArrayBox scratch;
+            const auto faces = remora_tracer::horizontal(
+                bx, geom[lev].Domain(), geom[0].data(), solverChoice.tracer_Hadv_scheme,
+                0, old, Huon, Hvom, msku, mskv, scratch, false, reg);
+            remora_tracer::advect_tile<2>(bx, faces,
+            [=] AMREX_GPU_DEVICE (int i, int j, int k, int n,
+                                  Real xlo, Real xhi, Real ylo, Real yhi)
+            {
+                const remora_tracer::VerticalFlux vertical{old, W, N, n};
+                const Real c = dt_lev*pm(i,j,0)*pn(i,j,0);
+                const Real dxy = c*(xhi-xlo)+c*(yhi-ylo);
+                const Real t_h = current(i,j,k,n)-dxy;
+                const Real dz = vertical(i,j,k+1)-vertical(i,j,k);
+                current(i,j,k,n) = (t_h-c*dz) / Hz(i,j,k);
+            });
+        }
+#endif
+        for (int i_comp=paired; i_comp < ncons; i_comp++)
         {
 #ifdef REMORA_USE_NETCDF
             FArrayBox* fab_river_source;

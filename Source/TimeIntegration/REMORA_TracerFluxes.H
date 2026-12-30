@@ -215,11 +215,73 @@ horizontal (amrex::Box const& bx, amrex::Box const& domain,
     return {FX, FE};
 }
 
+#ifdef AMREX_USE_CUDA
 /**
- * Each CUDA block shares two flux planes. The last column and row only supply
- * the high faces of adjacent cells. At block boundaries only the low face
- * owner writes the register, except for the last face of the box.
+ * One pair of horizontal flux planes per component. The last column
+ * and row supply high faces. Each register entry has a single owner.
+ * A pair shares water transports, metrics and masks. Each tracer keeps
+ * its own limiter, vertical flux and register component.
  */
+template <int Count, class Update>
+inline void advect_tile (amrex::Box const& bx, HorizontalFaces const& faces,
+                         Update const& update)
+{
+    using namespace amrex;
+    static_assert(Count == 1 || Count == 2);
+    AMREX_ASSERT(!faces.FX && !faces.FE);
+    const auto hi = amrex::ubound(bx);
+    const auto gx = faces.gx;
+    const auto gy = faces.gy;
+    const auto u = faces.u;
+    const auto v = faces.v;
+    const auto reg = faces.reg;
+    constexpr int nx = 32, ny = 8;
+    constexpr int threads = nx*ny;
+    const int nbx = (bx.length(0)+nx-2)/(nx-1);
+    const int nby = (bx.length(1)+ny-2)/(ny-1);
+    const auto lo = amrex::lbound(bx);
+    AnyCTO(TypeList<CompileTimeOptions<0,1>>{}, {faces.upstream3},
+    [&] (auto const& f) { amrex::launch<threads>(nbx*nby*bx.length(2), Gpu::gpuStream(), f); },
+    [=] AMREX_GPU_DEVICE (auto up3) noexcept
+    {
+        __shared__ Real fx[Count][threads];
+        __shared__ Real fy[Count][threads];
+        const int tid = threadIdx.x;
+        const int tx = tid % nx, ty = tid / nx;
+        const int b = static_cast<int>(blockIdx.x);
+        const int i = lo.x + (b % nbx)*(nx-1) + tx;
+        const int j = lo.y + ((b / nbx) % nby)*(ny-1) + ty;
+        const int k = lo.z + b / (nbx*nby);
+        const bool own_x = tx < nx-1 && i <= hi.x;
+        const bool own_y = ty < ny-1 && j <= hi.y;
+        #pragma unroll
+        for (int n = 0; n < Count; ++n) {
+            if (own_y && i <= hi.x+1) {
+                auto grad = gx;
+                grad.q = Array4<Real const>(gx.q,n);
+                const Real flux = face_flux<0>(i,j,k,up3,grad.q,u,grad);
+                fx[n][tid] = flux;
+                if (reg.x && (own_x || i == hi.x+1)) { reg.x(i,j,k,n) = flux * reg.dx; }
+            }
+            if (own_x && j <= hi.y+1) {
+                auto grad = gy;
+                grad.q = Array4<Real const>(gy.q,n);
+                const Real flux = face_flux<1>(i,j,k,up3,grad.q,v,grad);
+                fy[n][tid] = flux;
+                if (reg.y && (own_y || j == hi.y+1)) { reg.y(i,j,k,n) = flux * reg.dy; }
+            }
+        }
+        __syncthreads();
+        if (own_x && own_y) {
+            #pragma unroll
+            for (int n = 0; n < Count; ++n) {
+                update(i,j,k,n,fx[n][tid],fx[n][tid+1],fy[n][tid],fy[n][tid+nx]);
+            }
+        }
+    });
+}
+#endif
+
 template <class Update>
 inline void advect (amrex::Box const& bx, HorizontalFaces const& faces, Update const& update)
 {
@@ -227,45 +289,10 @@ inline void advect (amrex::Box const& bx, HorizontalFaces const& faces, Update c
     using namespace amrex;
 #ifdef AMREX_USE_CUDA
     if (!faces.FX) {
-        const auto hi = amrex::ubound(bx);
-        const auto gx = faces.gx;
-        const auto gy = faces.gy;
-        const auto u = faces.u;
-        const auto v = faces.v;
-        const auto reg = faces.reg;
-        constexpr int nx = 32, ny = 8;
-        constexpr int threads = nx*ny;
-        const int nbx = (bx.length(0)+nx-2)/(nx-1);
-        const int nby = (bx.length(1)+ny-2)/(ny-1);
-        const auto lo = amrex::lbound(bx);
-        AnyCTO(TypeList<CompileTimeOptions<0,1>>{}, {faces.upstream3},
-        [&] (auto const& f) { amrex::launch<threads>(nbx*nby*bx.length(2), Gpu::gpuStream(), f); },
-        [=] AMREX_GPU_DEVICE (auto up3) noexcept
+        advect_tile<1>(bx, faces, [=] AMREX_GPU_DEVICE (int i, int j, int k, int,
+                                                       Real xlo, Real xhi, Real ylo, Real yhi)
         {
-            __shared__ Real fx[threads];
-            __shared__ Real fy[threads];
-            const int tid = threadIdx.x;
-            const int tx = tid % nx, ty = tid / nx;
-            const int b = static_cast<int>(blockIdx.x);
-            const int i = lo.x + (b % nbx)*(nx-1) + tx;
-            const int j = lo.y + ((b / nbx) % nby)*(ny-1) + ty;
-            const int k = lo.z + b / (nbx*nby);
-            const bool own_x = tx < nx-1 && i <= hi.x;
-            const bool own_y = ty < ny-1 && j <= hi.y;
-            if (own_y && i <= hi.x+1) {
-                const Real flux = face_flux<0>(i,j,k,up3,gx.q,u,gx);
-                fx[tid] = flux;
-                if (reg.x && (own_x || i == hi.x+1)) { reg.x(i,j,k) = flux * reg.dx; }
-            }
-            if (own_x && j <= hi.y+1) {
-                const Real flux = face_flux<1>(i,j,k,up3,gy.q,v,gy);
-                fy[tid] = flux;
-                if (reg.y && (own_y || j == hi.y+1)) { reg.y(i,j,k) = flux * reg.dy; }
-            }
-            __syncthreads();
-            if (own_x && own_y) {
-                update(i,j,k,fx[tid],fx[tid+1],fy[tid],fy[tid+nx]);
-            }
+            update(i,j,k,xlo,xhi,ylo,yhi);
         });
         return;
     }

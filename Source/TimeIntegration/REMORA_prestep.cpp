@@ -1,5 +1,6 @@
 #include <REMORA.H>
 #include <REMORA_Shortwave.H>
+#include "REMORA_TracerFluxes.H"
 
 using namespace amrex;
 
@@ -166,7 +167,55 @@ REMORA::prestep (int lev,
             Wi_tr = fab_Wtr.const_array(1);
         }
 
-        for (int i_comp=0; i_comp < ncons; i_comp++) {
+        // Old tracer fields supply all neighbouring values. Each predictor
+        // reads only its own cell of S_new before diffusion overwrites it.
+        // Temperature and salinity can therefore share this update while
+        // passive tracers and nonlocal or split fluxes keep the usual path.
+        int paired = 0;
+#ifdef AMREX_USE_CUDA
+        if (ncons >= 2 && !solverChoice.do_rivers && !implicit_w &&
+            !vec_ghats[lev] && lambda == one && nrhs == 0 && nstp == 0 && nnew == 0 &&
+            remora_tracer::inline_vertical(N) && bx.smallEnd(2) == 0 &&
+            bx.bigEnd(2) == N && std::is_same_v<Real,double>) {
+            paired = 2;
+            const auto old = S_old.const_array(mfi);
+            const auto current = S_new.array(mfi);
+            const auto store = vec_sstore[lev]->array(mfi);
+            const auto bottom = vec_btflx[lev]->const_array(mfi);
+            const auto surface = vec_stflx[lev]->const_array(mfi);
+            FArrayBox scratch;
+            const auto faces = remora_tracer::horizontal(
+                bx, geom[lev].Domain(), geom[0].data(), solverChoice.tracer_Hadv_scheme,
+                0, old, Huon, Hvom, msku, mskv, scratch, false);
+            const Real gamma = one/Real(6);
+            const Real w1 = (iic == ntfirst) ? one : Real(0.5)+gamma;
+            const Real w2 = (iic == ntfirst) ? zero : Real(0.5)-gamma;
+            const Real dtau = dtau_pred;
+            remora_tracer::advect_tile<2>(bx, faces,
+            [=] AMREX_GPU_DEVICE (int i, int j, int k, int n,
+                                  Real xlo, Real xhi, Real ylo, Real yhi)
+            {
+                const Real h = Hz(i,j,k);
+                const Real c = dtau*pm(i,j,0)*pn(i,j,0);
+                const Real dw = W_tr(i,j,k+1)-W_tr(i,j,k);
+                const Real hp = h-c*(Huon(i+1,j,k)-Huon(i,j,k)+
+                                     Hvom(i,j+1,k)-Hvom(i,j,k)+dw);
+                const Real dc = one/hp;
+                const remora_tracer::VerticalFlux vertical{old, W_tr, N, n};
+                const Real ts = h*(w1*old(i,j,k,n)+w2*current(i,j,k,n)) -
+                                c*(xhi-xlo+yhi-ylo);
+                const Real dz = vertical(i,j,k+1)-vertical(i,j,k);
+                store(i,j,k,n) = dc*(ts-c*dz);
+
+                // Tracer branch of prestep_diffusion with lambda = 1.
+                // Only top and bottom fluxes enter this explicit part.
+                const Real low  = k == 0 ? dt_lev*bottom(i,j,0,n) : zero;
+                const Real high = k == N ? dt_lev*surface(i,j,0,n) : zero;
+                current(i,j,k,n) = old(i,j,k,n)*Real(0.5)*(h+h)+(high-low);
+            });
+        }
+#endif
+        for (int i_comp=paired; i_comp < ncons; i_comp++) {
             Array4<Real> const& sstore = (vec_sstore[lev])->array(mfi,i_comp);
 #ifdef REMORA_USE_NETCDF
             FArrayBox* fab_river_source;
@@ -196,7 +245,7 @@ REMORA::prestep (int lev,
 
         // akt_comp maps each tracer onto the vertical diffusivity it mixes with: its own for
         // temperature and salinity, salinity's for every passive tracer.
-        for (int i_comp=0; i_comp < ncons; i_comp++) {
+        for (int i_comp=paired; i_comp < ncons; i_comp++) {
             const Array4<Real const>& stflx = vec_stflx[lev]->const_array(mfi,i_comp);
             const Array4<Real const>& btflx = vec_btflx[lev]->const_array(mfi,i_comp);
             const Array4<Real const>& Akt = vec_Akt[lev]->const_array(mfi,akt_comp(i_comp));
