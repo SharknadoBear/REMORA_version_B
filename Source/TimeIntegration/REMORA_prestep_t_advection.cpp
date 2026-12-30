@@ -51,13 +51,12 @@ REMORA::prestep_t_advection (int lev, const Box& tbx,
                             Real dtau)
 {
     BL_PROFILE("REMORA::prestep_t_advection()");
-    // Both face fluxes need the full scratch width for the following river pass.
-    FArrayBox fab(grow(tbx,IntVect(NGROW,NGROW,0)),2,The_Async_Arena());
-    auto FX = fab.array(0);
-    auto FE = fab.array(1);
-    remora_tracer::horizontal(tbx, geom[lev].Domain(), geom[0].data(),
-                              solverChoice.tracer_Hadv_scheme, nrhs, tempold,
-                              Huon, Hvom, msku, mskv, FX, FE);
+    FArrayBox fab;
+    const auto faces = remora_tracer::horizontal(
+        tbx, geom[lev].Domain(), geom[0].data(), solverChoice.tracer_Hadv_scheme,
+        nrhs, tempold, Huon, Hvom, msku, mskv, fab, solverChoice.do_rivers);
+    const auto FX = faces.FX;
+    const auto FE = faces.FE;
 
     bool do_rivers_cons = (river_source.size() > 0);
     if (solverChoice.do_rivers) {
@@ -135,12 +134,12 @@ REMORA::prestep_t_advection (int lev, const Box& tbx,
         Hzp = fab_Hzp.array();
     }
 
-    ParallelFor(tbx, [=] AMREX_GPU_DEVICE (int i, int j, int k)
+    remora_tracer::advect(tbx, faces,
+    [=] AMREX_GPU_DEVICE (int i, int j, int k, Real xlo, Real xhi, Real ylo, Real yhi)
     {
         const Real ts = Hz(i,j,k)*( cff1 * tempold(i,j,k)+
                                     cff2 * tempcache(i,j,k) )-
-                                    cff  * pm(i,j,0)*pn(i,j,0) * (FX(i+1,j,k)-FX(i,j,k)+
-                                                                  FE(i,j+1,k)-FE(i,j,k));
+                                    cff  * pm(i,j,0)*pn(i,j,0) * (xhi-xlo+yhi-ylo);
 
         Real dW = W(i,j,k+1)-W(i,j,k);
         if (implicit_w) {

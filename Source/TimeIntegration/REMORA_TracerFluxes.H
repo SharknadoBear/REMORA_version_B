@@ -13,6 +13,19 @@ struct RefluxFaces
     amrex::Real dx{}, dy{};
 };
 
+// Preserve the rounding of a CUDA multiply that used to end a kernel
+// or feed a separately rounded term in the face expression.
+AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+amrex::Real rounded_product (amrex::Real a, amrex::Real b) noexcept
+{
+#if defined(__CUDA_ARCH__)
+    if constexpr (sizeof(amrex::Real) == sizeof(double)) { return __dmul_rn(a,b); }
+    else { return __fmul_rn(a,b); }
+#else
+    return a*b;
+#endif
+}
+
 // Vertical advection reads the old tracer field, separate from the output.
 // CUDA trades recomputing one face for avoiding a write and two reads of FC.
 // Round the last product just as when it went through a scratch array.
@@ -35,12 +48,7 @@ struct VerticalFlux
         } else {
             value = c2*(q(i,j,k-1,n)+q(i,j,k,n)) - c3*(q(i,j,k-2,n)+q(i,j,k+1,n));
         }
-#if defined(__CUDA_ARCH__)
-        if constexpr (sizeof(Real) == sizeof(double)) { return __dmul_rn(value,w(i,j,k)); }
-        else { return __fmul_rn(value,w(i,j,k)); }
-#else
-        return value*w(i,j,k);
-#endif
+        return rounded_product(value,w(i,j,k));
     }
 };
 
@@ -70,17 +78,48 @@ struct FaceGradient
         if constexpr (Dir == 0) { i = amrex::min(amrex::max(i,lo),hi); }
         else                    { j = amrex::min(amrex::max(j,lo),hi); }
         const Real diff = q(i,j,k,nrhs) - q(i-(Dir==0),j-(Dir==1),k,nrhs);
-#if defined(__CUDA_ARCH__)
-        if constexpr (sizeof(Real) == sizeof(double)) { return __dmul_rn(diff,mask(i,j,0)); }
-        else { return __fmul_rn(diff,mask(i,j,0)); }
-#else
-        return diff * mask(i,j,0);
-#endif
+        return rounded_product(diff,mask(i,j,0));
     }
 };
 
-// Keep the same flux expression for stored and on-demand gradients. Tracer
-// values use component zero of the passed view, gradients use nrhs.
+// Tracer values use component zero of the passed view. Gradients use nrhs.
+// Keep the same face expression for stored and on-demand fluxes.
+template <int Dir, class G, class Up3>
+AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+amrex::Real face_flux (int i, int j, int k, Up3 up3,
+                       amrex::Array4<amrex::Real const> const& q,
+                       amrex::Array4<amrex::Real const> const& transport, G const& grad) noexcept
+{
+    using namespace amrex;
+    constexpr int di = Dir == 0, dj = Dir == 1;
+    const Real g0 = grad(i-di,j-dj,k);
+    const Real g1 = grad(i,j,k);
+    const Real g2 = grad(i+di,j+dj,k);
+    const Real sum = q(i,j,k)+q(i-di,j-dj,k);
+    const Real h = transport(i,j,k);
+    if (up3.value) {
+        const Real curv_i = -g1+g2;
+        const Real curv_im1 = -g0+g1;
+        const Real corr = curv_i*std::min(h,Real(0.0)) + curv_im1*std::max(h,Real(0.0));
+        return h*Real(0.5)*sum - rounded_product(one/Real(6.0),corr);
+    } else {
+        const Real grad_i = Real(0.5)*(g1+g2);
+        const Real grad_im1 = Real(0.5)*(g0+g1);
+        return rounded_product(h*Real(0.5),sum - (one/Real(3.0))*(grad_i-grad_im1));
+    }
+}
+
+struct HorizontalFaces
+{
+    amrex::Array4<amrex::Real> FX{}, FE{};
+    FaceGradient<0> gx{};
+    FaceGradient<1> gy{};
+    amrex::Array4<amrex::Real const> u{}, v{};
+    RefluxFaces reg{};
+    int upstream3{};
+};
+
+/** Materialize both horizontal fluxes for the river pass and portable path. */
 template <class GX, class GY>
 inline void fluxes (amrex::Box const& ubx, amrex::Box const& vbx, int upstream3,
                     amrex::Array4<amrex::Real const> const& q,
@@ -89,64 +128,37 @@ inline void fluxes (amrex::Box const& ubx, amrex::Box const& vbx, int upstream3,
                     amrex::Array4<amrex::Real> const& FX, amrex::Array4<amrex::Real> const& FE,
                     GX const& FX0, GY const& FE0, RefluxFaces const& reg)
 {
+    BL_PROFILE("remora_tracer::fluxes()");
     using namespace amrex;
-    // Fluxes on the faces of the tile, from the curvature (upstream3) or the averaged
-    // gradient (centered4) at the cells on either side of the face
-    Real cffa=one/Real(6.0);
-    Real cffb=one/Real(3.0);
     AnyCTO(TypeList<CompileTimeOptions<0,1>>{}, {upstream3},
     [&] (auto const& fx, auto const& fy) { ParallelFor(ubx, vbx, fx, fy); },
     [=] AMREX_GPU_DEVICE (int i, int j, int k, auto up3)
     {
-        if (up3.value) {
-            const Real curv_i   = -FX0(i  ,j,k)+FX0(i+1,j,k);
-            const Real curv_im1 = -FX0(i-1,j,k)+FX0(i  ,j,k);
-
-            Real max_Huon = std::max(Huon(i,j,k),Real(0.0));
-            Real min_Huon = std::min(Huon(i,j,k),Real(0.0));
-            FX(i,j,k)=Huon(i,j,k)*Real(0.5)*(q(i,j,k)+q(i-1,j,k))-
-                cffa*(curv_i*min_Huon+ curv_im1*max_Huon);
-        } else {
-            const Real grad_i   = Real(0.5)*(FX0(i  ,j,k)+FX0(i+1,j,k));
-            const Real grad_im1 = Real(0.5)*(FX0(i-1,j,k)+FX0(i  ,j,k));
-            FX(i,j,k)=Huon(i,j,k)*Real(0.5)*(q(i,j,k)+q(i-1,j,k)-
-                                       cffb*(grad_i- grad_im1));
-        }
+        FX(i,j,k) = face_flux<0>(i,j,k,up3,q,Huon,FX0);
         if (reg.x) { reg.x(i,j,k) = FX(i,j,k) * reg.dx; }
     },
     [=] AMREX_GPU_DEVICE (int i, int j, int k, auto up3)
     {
-        if (up3.value) {
-            const Real curv_j   = -FE0(i,j  ,k)+FE0(i,j+1,k);
-            const Real curv_jm1 = -FE0(i,j-1,k)+FE0(i,j  ,k);
-
-            Real max_Hvom = std::max(Hvom(i,j,k),Real(0.0));
-            Real min_Hvom = std::min(Hvom(i,j,k),Real(0.0));
-
-            FE(i,j,k)=Hvom(i,j,k)*Real(0.5)*(q(i,j,k)+q(i,j-1,k))-
-                cffa*(curv_j*min_Hvom+ curv_jm1*max_Hvom);
-        } else {
-            const Real grad_j   = Real(0.5)*(FE0(i,j  ,k)+FE0(i,j+1,k));
-            const Real grad_jm1 = Real(0.5)*(FE0(i,j-1,k)+FE0(i,j  ,k));
-            FE(i,j,k)=Hvom(i,j,k)*Real(0.5)*(q(i,j,k)+q(i,j-1,k)-
-                                       cffb*(grad_j- grad_jm1));
-        }
+        FE(i,j,k) = face_flux<1>(i,j,k,up3,q,Hvom,FE0);
         if (reg.y) { reg.y(i,j,k) = FE(i,j,k) * reg.dy; }
     });
 }
 
-// Horizontal tracer advection for both the predictor and the final update.
-// Write the flux register here if no subsequent river correction is needed.
-inline void horizontal (amrex::Box const& bx, amrex::Box const& domain,
-                        amrex::GeometryData const& geomdata, AdvectionScheme hadv,
-                        int nrhs, amrex::Array4<amrex::Real const> const& q,
-                        amrex::Array4<amrex::Real const> const& Huon,
-                        amrex::Array4<amrex::Real const> const& Hvom,
-                        amrex::Array4<amrex::Real const> const& msku,
-                        amrex::Array4<amrex::Real const> const& mskv,
-                        amrex::Array4<amrex::Real> const& FX, amrex::Array4<amrex::Real> const& FE,
-                        RefluxFaces const& reg = {})
+/**
+ * Prepare the horizontal advection stencil. Rivers modify the face fluxes
+ * before the update and therefore require the full scratch width.
+ */
+inline HorizontalFaces
+horizontal (amrex::Box const& bx, amrex::Box const& domain,
+            amrex::GeometryData const& geomdata, AdvectionScheme hadv,
+            int nrhs, amrex::Array4<amrex::Real const> const& q,
+            amrex::Array4<amrex::Real const> const& Huon,
+            amrex::Array4<amrex::Real const> const& Hvom,
+            amrex::Array4<amrex::Real const> const& msku,
+            amrex::Array4<amrex::Real const> const& mskv,
+            amrex::FArrayBox& scratch, bool rivers, RefluxFaces const& reg = {})
 {
+    BL_PROFILE("remora_tracer::horizontal()");
     using namespace amrex;
     if (hadv != AdvectionScheme::upstream3 && hadv != AdvectionScheme::centered4) {
         Error("Not a valid horizontal advection scheme");
@@ -166,10 +178,21 @@ inline void horizontal (amrex::Box const& bx, amrex::Box const& domain,
     const int jhi = is_periodic_in_y ? std::numeric_limits<int>::max()    : dhi.y+1;
 
 #ifdef AMREX_USE_CUDA
+    const FaceGradient<0> gx{q,msku,ilo,ihi,nrhs};
+    const FaceGradient<1> gy{q,mskv,jlo,jhi,nrhs};
+    if (Gpu::inLaunchRegion() && !rivers) {
+        return {{}, {}, gx, gy, Huon, Hvom, reg, upstream3};
+    }
+#else
+    amrex::ignore_unused(rivers);
+#endif
+    scratch.resize(grow(bx,IntVect(NGROW,NGROW,0)),2,The_Async_Arena());
+    const auto FX = scratch.array(0);
+    const auto FE = scratch.array(1);
+#ifdef AMREX_USE_CUDA
     if (Gpu::inLaunchRegion()) {
-        fluxes(ubx, vbx, upstream3, q, Huon, Hvom, FX, FE,
-               FaceGradient<0>{q,msku,ilo,ihi,nrhs}, FaceGradient<1>{q,mskv,jlo,jhi,nrhs}, reg);
-        return;
+        fluxes(ubx, vbx, upstream3, q, Huon, Hvom, FX, FE, gx, gy, reg);
+        return {FX, FE};
     }
 #endif
     const Box utbxp1 = surroundingNodes(grow(bx,0,1),0);
@@ -189,6 +212,70 @@ inline void horizontal (amrex::Box const& bx, amrex::Box const& domain,
         FE0(i,j,k)=(q(i,jj,k,nrhs)-q(i,jj-1,k,nrhs)) * mskv(i,jj,0);
     });
     fluxes(ubx, vbx, upstream3, q, Huon, Hvom, FX, FE, FX0, FE0, reg);
+    return {FX, FE};
+}
+
+/**
+ * Each CUDA block shares two flux planes. The last column and row only supply
+ * the high faces of adjacent cells. At block boundaries only the low face
+ * owner writes the register, except for the last face of the box.
+ */
+template <class Update>
+inline void advect (amrex::Box const& bx, HorizontalFaces const& faces, Update const& update)
+{
+    BL_PROFILE("remora_tracer::advect()");
+    using namespace amrex;
+#ifdef AMREX_USE_CUDA
+    if (!faces.FX) {
+        const auto hi = amrex::ubound(bx);
+        const auto gx = faces.gx;
+        const auto gy = faces.gy;
+        const auto u = faces.u;
+        const auto v = faces.v;
+        const auto reg = faces.reg;
+        constexpr int nx = 32, ny = 8;
+        constexpr int threads = nx*ny;
+        const int nbx = (bx.length(0)+nx-2)/(nx-1);
+        const int nby = (bx.length(1)+ny-2)/(ny-1);
+        const auto lo = amrex::lbound(bx);
+        AnyCTO(TypeList<CompileTimeOptions<0,1>>{}, {faces.upstream3},
+        [&] (auto const& f) { amrex::launch<threads>(nbx*nby*bx.length(2), Gpu::gpuStream(), f); },
+        [=] AMREX_GPU_DEVICE (auto up3) noexcept
+        {
+            __shared__ Real fx[threads];
+            __shared__ Real fy[threads];
+            const int tid = threadIdx.x;
+            const int tx = tid % nx, ty = tid / nx;
+            const int b = static_cast<int>(blockIdx.x);
+            const int i = lo.x + (b % nbx)*(nx-1) + tx;
+            const int j = lo.y + ((b / nbx) % nby)*(ny-1) + ty;
+            const int k = lo.z + b / (nbx*nby);
+            const bool own_x = tx < nx-1 && i <= hi.x;
+            const bool own_y = ty < ny-1 && j <= hi.y;
+            if (own_y && i <= hi.x+1) {
+                const Real flux = face_flux<0>(i,j,k,up3,gx.q,u,gx);
+                fx[tid] = flux;
+                if (reg.x && (own_x || i == hi.x+1)) { reg.x(i,j,k) = flux * reg.dx; }
+            }
+            if (own_x && j <= hi.y+1) {
+                const Real flux = face_flux<1>(i,j,k,up3,gy.q,v,gy);
+                fy[tid] = flux;
+                if (reg.y && (own_y || j == hi.y+1)) { reg.y(i,j,k) = flux * reg.dy; }
+            }
+            __syncthreads();
+            if (own_x && own_y) {
+                update(i,j,k,fx[tid],fx[tid+1],fy[tid],fy[tid+nx]);
+            }
+        });
+        return;
+    }
+#endif
+    const auto FX = faces.FX;
+    const auto FE = faces.FE;
+    ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k)
+    {
+        update(i,j,k,FX(i,j,k),FX(i+1,j,k),FE(i,j,k),FE(i,j+1,k));
+    });
 }
 } // namespace remora_tracer
 #endif

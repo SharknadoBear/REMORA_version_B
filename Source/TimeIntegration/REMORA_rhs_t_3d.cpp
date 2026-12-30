@@ -46,18 +46,17 @@ REMORA::rhs_t_3d (int lev, const Box& bx,
                  const Array4<Real>& fy_reg)
 {
     BL_PROFILE("REMORA::rhs_t_3d()");
-    // Both face fluxes need the full scratch width for the following river pass.
-    FArrayBox fab(grow(bx,IntVect(NGROW,NGROW,0)),2,The_Async_Arena());
-    auto FX = fab.array(0);
-    auto FE = fab.array(1);
+    FArrayBox fab;
     BL_PROFILE_VAR("REMORA::rhs_t_3d()::hadv",phadv);
     remora_tracer::RefluxFaces reg;
     if (fx_reg && !solverChoice.do_rivers) {
         reg = {fx_reg, fy_reg, geom[lev].CellSize(0), geom[lev].CellSize(1)};
     }
-    remora_tracer::horizontal(bx, geom[lev].Domain(), geom[0].data(),
-                              solverChoice.tracer_Hadv_scheme, nrhs, sstore,
-                              Huon, Hvom, msku, mskv, FX, FE, reg);
+    const auto faces = remora_tracer::horizontal(
+        bx, geom[lev].Domain(), geom[0].data(), solverChoice.tracer_Hadv_scheme,
+        nrhs, sstore, Huon, Hvom, msku, mskv, fab, solverChoice.do_rivers, reg);
+    const auto FX = faces.FX;
+    const auto FE = faces.FE;
 
     bool do_rivers_cons = (river_source.size() > 0);
     if (solverChoice.do_rivers) {
@@ -148,14 +147,15 @@ REMORA::rhs_t_3d (int lev, const Box& bx,
     }
 
     // Horizontal and then vertical advection of the tracer, in one pass
-    ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k)
+    remora_tracer::advect(bx, faces,
+    [=] AMREX_GPU_DEVICE (int i, int j, int k, Real xlo, Real xhi, Real ylo, Real yhi)
     {
         //
         //  Add in horizontal advection.
         //
         Real cff = dt_lev*pm(i,j,0)*pn(i,j,0);
-        Real cff1=cff*(FX(i+1,j,k)-FX(i,j,k));
-        Real cff2=cff*(FE(i,j+1,k)-FE(i,j,k));
+        Real cff1=cff*(xhi-xlo);
+        Real cff2=cff*(yhi-ylo);
         Real cff3=cff1+cff2;
 
         const Real t_h = t(i,j,k,nnew) - cff3;
