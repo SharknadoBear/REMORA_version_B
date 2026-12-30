@@ -1,4 +1,8 @@
 #include <REMORA.H>
+#ifdef AMREX_USE_CUDA
+#include <REMORA_TracerFluxes.H>
+#include <functional>
+#endif
 
 using namespace amrex;
 
@@ -72,6 +76,33 @@ REMORA::t3dmix2_s (const Box& bx,
                    const Real dt_lev, const int ncomp)
 {
     BL_PROFILE("REMORA::t3dmix2_s()");
+#ifdef AMREX_USE_CUDA
+    // The normal call updates S_new from S_old. Keep the two-pass path if
+    // the views overlap, since all faces must read the old concentration.
+    const auto before = std::less_equal<const Real*>{};
+    if (Gpu::inLaunchRegion() &&
+        (before(state.dataPtr()+state.size(), state_rhs.dataPtr()) ||
+         before(state_rhs.dataPtr()+state_rhs.size(), state.dataPtr()))) {
+        ParallelFor(bx, ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n)
+        {
+            // Round the masked faces as in the separate FX and FE arrays.
+            const auto xface = [&] (int x) noexcept {
+                const Real coef = Real(0.25)*(diff2(x,j,0,n)+diff2(x-1,j,0,n))*metu(x,j,0,MetricU::pmon_u);
+                const Real flux = coef*(Hz(x,j,k)+Hz(x-1,j,k))*(state_rhs(x,j,k,n)-state_rhs(x-1,j,k,n));
+                return remora_tracer::rounded_product(flux, msku(x,j,0));
+            };
+            const auto yface = [&] (int y) noexcept {
+                const Real coef = Real(0.25)*(diff2(i,y,0,n)+diff2(i,y-1,0,n))*metv(i,y,0,MetricV::pnom_v);
+                const Real flux = coef*(Hz(i,y,k)+Hz(i,y-1,k))*(state_rhs(i,y,k,n)-state_rhs(i,y-1,k,n));
+                return remora_tracer::rounded_product(flux, mskv(i,y,0));
+            };
+            const Real cff = dt_lev*pm(i,j,0)*pn(i,j,0);
+            state(i,j,k,n) += cff*((xface(i+1)-xface(i))+(yface(j+1)-yface(j)));
+        });
+        return;
+    }
+#endif
+
     //-----------------------------------------------------------------------
     //  Add in harmonic diffusivity s terms.
     //-----------------------------------------------------------------------
