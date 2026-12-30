@@ -211,25 +211,28 @@ struct FreeSurfaceAndFluxes : ScratchFields
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
     void zeta_step (int i, int j, T1 sch, T2 store_direct, bool save = true) const noexcept
     {
+        // The tile reads pm and pn for both velocity directions. Recreate
+        // the three products in set_derived_metrics order from those values.
+        const Real metric = Tiled ? pm(i,j,0)*pn(i,j,0) : pmn(i,j,0);
         Real rhs_zeta = zero;
         Real zeta_new, zw;
         if (sch.value == first_step) {
             rhs_zeta = (DUon(i,j,0)-DUon(i+1,j,0))+
                        (DVom(i,j,0)-DVom(i,j+1,0));
-            zeta_new = (zeta(i,j,0,kstp)+ pmn(i,j,0)*zcff1*rhs_zeta) * mskr(i,j,0);
+            zeta_new = (zeta(i,j,0,kstp)+ metric*zcff1*rhs_zeta) * mskr(i,j,0);
             zw = Real(0.5)*(zeta(i,j,0,kstp)+zeta_new);
         } else if (sch.value == leapfrog) {
             rhs_zeta = (DUon(i,j,0)-DUon(i+1,j,0))+
                        (DVom(i,j,0)-DVom(i,j+1,0));
             zeta_new = (zeta(i,j,0,kstp)+
-                        pmn(i,j,0)*zcff1*rhs_zeta) * mskr(i,j,0);
+                        metric*zcff1*rhs_zeta) * mskr(i,j,0);
             zw = zcff5*zeta(i,j,0,krhs)+
                  zcff4*(zeta(i,j,0,kstp)+zeta_new);
         } else {
             Real cff=zcff1*((DUon(i,j,0)-DUon(i+1,j,0))+
                             (DVom(i,j,0)-DVom(i,j+1,0)));
             zeta_new = zeta(i,j,0,kstp)+
-                pmn(i,j,0)*(cff+
+                metric*(cff+
                             zcff2*rzeta(i,j,0,kstp)-
                             zcff3*rzeta(i,j,0,ptsk));
             zeta_new *= mskr(i,j,0);
@@ -530,7 +533,8 @@ struct MomentumStep : ScratchFields
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
     void step_u (int i, int j, Real rhs, T1 am3, T2 is_pred) const noexcept
     {
-        Real cff=pmn4_u(i,j,0);
+        const Real cff = Tiled
+            ? (pm(i,j,0)+pm(i-1,j,0))*(pn(i,j,0)+pn(i-1,j,0)) : pmn4_u(i,j,0);
         Real Dnew_avg=one/(Dnew(i,j,0)+Dnew(i-1,j,0));
         Real Dstp_sum=(zeta(i,j,0,kstp)+h(i,j,0))+(zeta(i-1,j,0,kstp)+h(i-1,j,0));
         if (am3.value) {
@@ -555,7 +559,8 @@ struct MomentumStep : ScratchFields
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
     void step_v (int i, int j, Real rhs, T1 am3, T2 is_pred) const noexcept
     {
-        Real cff=pmn4_v(i,j,0);
+        const Real cff = Tiled
+            ? (pm(i,j,0)+pm(i,j-1,0))*(pn(i,j,0)+pn(i,j-1,0)) : pmn4_v(i,j,0);
         Real Dnew_avg=one/(Dnew(i,j,0)+Dnew(i,j-1,0));
         Real Dstp_sum=(zeta(i,j,0,kstp)+h(i,j,0))+(zeta(i,j-1,0,kstp)+h(i,j-1,0));
         if (am3.value) {
