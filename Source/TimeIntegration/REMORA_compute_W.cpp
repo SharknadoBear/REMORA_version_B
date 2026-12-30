@@ -25,6 +25,35 @@ REMORA::compute_W (const Box& bx2d,
                    const int N)
 {
     BL_PROFILE("REMORA::compute_W()");
+#ifdef AMREX_USE_CUDA
+    // Keep each short column's partial sums local. Integrate from the
+    // bottom in the same order before correcting the interior interfaces.
+    if (Gpu::inLaunchRegion() && N < 16) {
+        ParallelFor(bx2d, [=] AMREX_GPU_DEVICE (int i, int j, int)
+        {
+            GpuArray<Real,16> sum;
+            Real w = zero;
+            AMREX_UNROLL_LOOP(16)
+            for (int k = 0; k < 16; ++k) {
+                if (k <= N) {
+                    w = w - (Huon(i+1,j,k)-Huon(i,j,k)) - (Hvom(i,j+1,k)-Hvom(i,j,k));
+                    sum[k] = w;
+                }
+            }
+            const Real depth = h(i,j,0,0);
+            const Real scale = w / (z_w(i,j,N+1)+depth);
+            W(i,j,0) = zero;
+            AMREX_UNROLL_LOOP(16)
+            for (int k = 1; k < 16; ++k) {
+                if (k <= N) {
+                    W(i,j,k) = std::fma(-scale, z_w(i,j,k)+depth, sum[k-1]);
+                }
+            }
+            W(i,j,N+1) = zero;
+        });
+        return;
+    }
+#endif
     ParallelFor(bx2d, [=] AMREX_GPU_DEVICE (int i, int j, int )
     {
         W(i,j,0) = zero;

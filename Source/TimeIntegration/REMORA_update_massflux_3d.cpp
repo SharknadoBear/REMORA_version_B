@@ -47,6 +47,64 @@ REMORA::update_massflux_3d (int lev, const Box& bx,
     auto bxD=bx;
     bxD.makeSlab(2,0);
 
+#ifdef AMREX_USE_CUDA
+    // A short column fits in thread-local storage. Keep both bottom-up
+    // sums in their original order and round the flux before the final
+    // correction. Only physical edges need the extra velocity correction.
+    if (Gpu::inLaunchRegion() && N < 16) {
+        ParallelFor(bxD, [=] AMREX_GPU_DEVICE (int i, int j, int)
+        {
+            const bool edge = (!is_periodic_in_x && (i == dlo.x-joff || i == dhi.x+1))
+                           || (!is_periodic_in_y && (j == dlo.y-ioff || j == dhi.y+1));
+            const Real half_width = Real(0.5)*om_v_or_on_u(i,j,0);
+            GpuArray<Real,16> area, flux;
+            Real total = zero;
+            Real transport = zero;
+            Real average = zero;
+            AMREX_UNROLL_LOOP(16)
+            for (int k = 0; k < 16; ++k) {
+                if (k <= N) {
+                    const Real a = half_width * (Hz(i,j,k)+Hz(i-ioff,j-joff,k));
+                    const Real u = phi(i,j,k,nnew);
+                    area[k] = a;
+                    total += a;
+                    if (edge) {
+                        transport = std::fma(a, u, transport);
+                    } else {
+                        flux[k] = Real(0.5)*std::fma(u, a, Hphi(i,j,k));
+                        average += flux[k];
+                    }
+                }
+            }
+
+            const Real inv = one/total;
+            const Real mean = inv*Dphi_avg1(i,j,0);
+            phibar(i,j,0,0) = mean;
+            phibar(i,j,0,1) = mean;
+            if (edge) {
+                const Real offset = inv*(transport-Dphi_avg1(i,j,0));
+                AMREX_UNROLL_LOOP(16)
+                for (int k = 0; k < 16; ++k) {
+                    if (k <= N) {
+                        const Real u = (phi(i,j,k,nnew)-offset)*msk(i,j,0);
+                        phi(i,j,k,nnew) = u;
+                        flux[k] = Real(0.5)*std::fma(u, area[k], Hphi(i,j,k));
+                        average += flux[k];
+                    }
+                }
+            }
+            const Real correction = inv*(average-Dphi_avg2(i,j,0));
+            AMREX_UNROLL_LOOP(16)
+            for (int k = 0; k < 16; ++k) {
+                if (k <= N) {
+                    Hphi(i,j,k) = std::fma(-area[k], correction, flux[k]);
+                }
+            }
+        });
+        return;
+    }
+#endif
+
     // Tile-private column sums, each built up level by level from the bottom: the column's
     // face area (then its inverse), the transport sum of DC*phi (then its correction), and
     // the sum of Hphi (then its correction)
