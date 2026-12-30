@@ -105,6 +105,40 @@ REMORA::store_2d_flux (int lev, Real dt_lev)
 
     // The previous step's end-of-step value is this step's start-of-step value: DU_avg2 is
     // accumulated during a step and only meaningful once it is over.
+#ifdef AMREX_USE_GPU
+    // On a local handoff the valid faces and the entire two-cell halo
+    // are updated together. Each face can save its own old value just
+    // before replacing it, or seed both snapshots from the first flux.
+    const IntVect halo(NGROW,NGROW,0);
+    if (Gpu::inLaunchRegion() && Gpu::inStreamOrderedRegion() && ParallelDescriptor::NProcs() == 1
+        && grids[lev].size() == 1 && !geom[lev].isAnyPeriodic()
+        && vec_Dubar_new[lev]->nGrowVect() == halo && vec_Dvbar_new[lev]->nGrowVect() == halo) {
+        const bool fresh = Dubar_fresh[lev];
+        const auto roll = [=] (const MultiFab& avg, const MultiFab& metric, int component,
+                               MultiFab& prev, MultiFab& next) {
+            const auto a = avg.const_array(0);
+            const auto length = metric.const_array(0,component);
+            const auto dst = next.array(0);
+            const auto old = prev.array(0);
+            ParallelFor(amrex::grow(next.boxArray()[0], halo),
+            [=] AMREX_GPU_DEVICE (int i, int j, int)
+            {
+                const Real q = a(i,j,0) / length(i,j,0);
+                old(i,j,0) = fresh ? q : dst(i,j,0);
+                dst(i,j,0) = q;
+            });
+        };
+        roll(*vec_DU_avg2[lev], *vec_metric_u[lev], MetricU::on_u,
+             *vec_Dubar_old[lev], *vec_Dubar_new[lev]);
+        roll(*vec_DV_avg2[lev], *vec_metric_v[lev], MetricV::om_v,
+             *vec_Dvbar_old[lev], *vec_Dvbar_new[lev]);
+        if (fresh) {
+            Dubar_dt_old[lev] = dt_lev;
+            Dubar_fresh[lev] = 0;
+        }
+        return;
+    }
+#endif
     MultiFab::Copy(*vec_Dubar_old[lev], *vec_Dubar_new[lev], 0, 0, 1,
                    vec_Dubar_new[lev]->nGrowVect());
     MultiFab::Copy(*vec_Dvbar_old[lev], *vec_Dvbar_new[lev], 0, 0, 1,

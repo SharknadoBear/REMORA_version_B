@@ -328,10 +328,34 @@ void REMORAFillPatcher::RegisterCoarseData (Vector<MultiFab const*> const& crse_
     IntVect src_ng = crse_data[0]->nGrowVect();
     IntVect dst_ng = m_cf_crse_data_old->nGrowVect();
 
-    m_cf_crse_data_old->ParallelCopy(*(crse_data[0]), 0, 0, m_ncomp,
-                                    src_ng, dst_ng, m_cgeom.periodicity()); // old data
-    m_cf_crse_data_new->ParallelCopy(*(crse_data[1]), 0, 0, m_ncomp,
-                                    src_ng, dst_ng, m_cgeom.periodicity()); // new data
+#ifdef AMREX_USE_GPU
+    // In the ordered handoff, a single nonperiodic donor can supply
+    // both time levels directly, including any required ghost planes.
+    // Define allocates both receivers on the same zero-ghost BoxArray.
+    const auto& boxes = m_cf_crse_data_old->boxArray();
+    const auto& src = crse_data[0]->boxArray();
+    if (Gpu::inLaunchRegion() && Gpu::inStreamOrderedRegion()
+        && ParallelDescriptor::NProcs() == 1 && !m_cgeom.isAnyPeriodic()
+        && boxes.size() == 1 && src.size() == 1 && src.ixType() == boxes.ixType()
+        && crse_data[1]->boxArray() == src && crse_data[1]->nGrowVect() == src_ng
+        && amrex::grow(src[0], src_ng).contains(boxes[0])) {
+        const auto a = crse_data[0]->const_array(0);
+        const auto b = crse_data[1]->const_array(0);
+        const auto old = m_cf_crse_data_old->array(0);
+        const auto next = m_cf_crse_data_new->array(0);
+        ParallelFor(boxes[0], m_ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n)
+        {
+            old(i,j,k,n) = a(i,j,k,n);
+            next(i,j,k,n) = b(i,j,k,n);
+        });
+    } else
+#endif
+    {
+        m_cf_crse_data_old->ParallelCopy(*(crse_data[0]), 0, 0, m_ncomp,
+                                        src_ng, dst_ng, m_cgeom.periodicity()); // old data
+        m_cf_crse_data_new->ParallelCopy(*(crse_data[1]), 0, 0, m_ncomp,
+                                        src_ng, dst_ng, m_cgeom.periodicity()); // new data
+    }
 
     m_crse_times[0] = crse_time[0]; // time of "old" coarse data
     m_crse_times[1] = crse_time[1]; // time of "new" coarse data

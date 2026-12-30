@@ -1,4 +1,5 @@
 #include <REMORA.H>
+#include <REMORA_BoxLocalLoops.H>
 
 #include <optional>
 
@@ -221,6 +222,15 @@ REMORA::register_coarse_data (int lev, Real time, Real dt_lev)
     }
     if (!to_fill.empty()) { amrex::FillBoundary(to_fill, per); }
 
+#ifdef AMREX_USE_GPU
+    // All receivers and donors are persistent. With one nonperiodic
+    // parent patch the flux and snapshot exchanges have no neighbours.
+    // Finish the handoff before the child reads its first time level.
+    OrderedPatchLoops handoff(grids[lev].size(), per);
+    handoff.start(cf_width >= 0 && !cf_flux_trend && ParallelDescriptor::NProcs() == 1
+                  && grids[lev+1].size() == 1 && !geom[lev+1].isAnyPeriodic());
+#endif
+
     if (cf_width > 0) {
         FPr_c[lev].RegisterCoarseData({cons_old[lev], cons_new[lev]}, {time, time + dt_lev});
     }
@@ -309,7 +319,30 @@ REMORA::roll_2d_snapshot (Vector<std::unique_ptr<MultiFab>>& old_v,
     if (fresh) {
         old_v[lev].reset(new MultiFab(like.boxArray(), like.DistributionMap(), ncomp, ng));
         new_v[lev].reset(new MultiFab(like.boxArray(), like.DistributionMap(), ncomp, ng));
-    } else {
+    }
+
+#ifdef AMREX_USE_GPU
+    if (Gpu::inLaunchRegion() && Gpu::inStreamOrderedRegion() && ParallelDescriptor::NProcs() == 1
+        && like.boxArray().size() == 1 && !geom[lev].isAnyPeriodic()
+        && src.boxArray() == like.boxArray() && ng.allLE(src.nGrowVect())) {
+        // Each cell owns both snapshots, including the entire halo.
+        const auto old = old_v[lev]->array(0);
+        const auto next = new_v[lev]->array(0);
+        const auto value = src.const_array(0);
+        ParallelFor(amrex::grow(like.boxArray()[0], ng),
+        [=] AMREX_GPU_DEVICE (int i, int j, int k)
+        {
+            const Real x = value(i,j,k);
+            for (int n = 0; n < ncomp; ++n) {
+                old(i,j,k,n) = fresh ? x : next(i,j,k,n);
+                next(i,j,k,n) = x;
+            }
+        });
+        return;
+    }
+#endif
+
+    if (!fresh) {
         MultiFab::Copy(*old_v[lev], *new_v[lev], 0, 0, ncomp, ng);
     }
 

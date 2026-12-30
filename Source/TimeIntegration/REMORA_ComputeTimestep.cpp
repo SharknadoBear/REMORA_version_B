@@ -9,6 +9,15 @@
 using namespace amrex;
 
 namespace {
+// Component zero of vec_h is the positive-down depth. The other
+// component can hold the bottom interface after stretch_transform.
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+Real gravity_wave_rate (Real grav, Real depth, Real pm, Real pn) noexcept
+{
+    const Real c = std::sqrt(grav * amrex::Math::abs(depth));
+    return c * std::sqrt(pm*pm + pn*pn);
+}
+
 /**
  * Barotropic Courant number sqrt(g h) * dtfast * sqrt(pm^2 + pn^2) above which a fixed time
  * step draws a warning. Measured, not derived, on the three-level Advection case with every
@@ -237,10 +246,7 @@ REMORA::max_gravity_wave_rate (int level) const
             // Land contributes nothing: h there is a fill depth, not a real one.
             if (mskr(i,j,0) <= Real(0.5)) { return {zero}; }
 
-            // Component 0 of vec_h is the bathymetry, positive down. Component 1 is not a
-            // second copy of it -- stretch_transform overwrites it with the bottom z_w.
-            const Real c = std::sqrt(grav * amrex::Math::abs(h(i,j,0,0)));
-            return {c * std::sqrt(pm(i,j,0)*pm(i,j,0) + pn(i,j,0)*pn(i,j,0))};
+            return {gravity_wave_rate(grav, h(i,j,0,0), pm(i,j,0), pn(i,j,0))};
         });
     }
 
@@ -283,28 +289,25 @@ REMORA::estTimeStep(int level) const
     // (REMORA_Advance.cpp), so the slow step only has to resolve the external gravity
     // wave to within that ratio. ReadParameters guarantees ndtfast is positive.
 
-    MultiFab ccvel(grids[level],dmap[level],3,0);
-
-    average_face_to_cellcenter(ccvel,0,
-        Array<const MultiFab*,3>{xvel_new[level], yvel_new[level], zvel_new[level]});
-
-    // amrex::ReduceMax's FabArray overloads take at most three FabArrays and this needs
-    // five, so drive ReduceOps directly. Unlike amrex::ReduceMax, ReduceOps::eval has no host
-    // fallback in a GPU build, so no Gpu::LaunchSafeGuard is wanted here.
-    ReduceOps<ReduceOpMax> reduce_op;
-    ReduceData<Real> reduce_data(reduce_op);
+    // Use the same cell-centered grid as the velocity average. Form the
+    // three averages where they are consumed and reduce the two limits
+    // together. A single vertical plane contributes the horizontal rate.
+    const Real grav = solverChoice.g;
+    const int bottom = geom[level].Domain().smallEnd(2);
+    ReduceOps<ReduceOpMax, ReduceOpMax> reduce_op;
+    ReduceData<Real, Real> reduce_data(reduce_op);
     using ReduceTuple = typename decltype(reduce_data)::Type;
 
 #ifdef _OPENMP
 #pragma omp parallel if (Gpu::notInLaunchRegion())
 #endif
-    for ( MFIter mfi(ccvel, TilingIfNotGPU()); mfi.isValid(); ++mfi )
+    for ( MFIter mfi(*vec_Hz[level], TilingIfNotGPU()); mfi.isValid(); ++mfi )
     {
-        // ccvel carries no ghost cells, so this is exactly its valid region -- the same
-        // cells the advective estimate has always visited.
         const Box& bx = mfi.tilebox();
-
-        Array4<Real const> const& u    = ccvel.const_array(mfi);
+        const auto u = xvel_new[level]->const_array(mfi);
+        const auto v = yvel_new[level]->const_array(mfi);
+        const auto w = zvel_new[level]->const_array(mfi);
+        const auto h = vec_h[level]->const_array(mfi);
         Array4<Real const> const& Hz   = vec_Hz[level]->const_array(mfi);
 
         // pm, pn and mskr live on the z-slab BoxArray built box-for-box from grids[level]
@@ -317,31 +320,38 @@ REMORA::estTimeStep(int level) const
         reduce_op.eval(bx, reduce_data,
         [=] AMREX_GPU_DEVICE (int i, int j, int k) -> ReduceTuple
         {
-            // Land contributes nothing
-            if (mskr(i,j,0) <= Real(0.5)) { return {zero}; }
+            if (mskr(i,j,0) <= Real(0.5)) { return {zero, zero}; }
 
-            Real inv_adv = amrex::max(amrex::Math::abs(u(i,j,k,0)) * pm(i,j,0),
-                                      amrex::Math::abs(u(i,j,k,1)) * pn(i,j,0));
+            // Match AMReX average_face_to_cellcenter on each staggered pair.
+            const Real uc = Real(0.5) * (u(i,j,k) + u(i+1,j,k));
+            const Real vc = Real(0.5) * (v(i,j,k) + v(i,j+1,k));
+            const Real wc = Real(0.5) * (w(i,j,k) + w(i,j,k+1));
+            Real inv_adv = amrex::max(amrex::Math::abs(uc) * pm(i,j,0),
+                                      amrex::Math::abs(vc) * pn(i,j,0));
 
             // Hz is the true thickness of this terrain-following layer; the geometry's
             // uniform dz is the thickness of a sigma level, not of a cell. The floor keeps
             // the division finite where Hz is zero, which optimized GCC builds evaluate
             // despite the guard; a positive Hz is never below it.
-            const Real w_rate = amrex::Math::abs(u(i,j,k,2))
+            const Real w_rate = amrex::Math::abs(wc)
                               / amrex::max(Hz(i,j,k), std::numeric_limits<Real>::min());
             if (Hz(i,j,k) > zero) {
                 inv_adv = amrex::max(inv_adv, w_rate);
             }
-            return {inv_adv};
+            const Real wave = k == bottom
+                ? gravity_wave_rate(grav, h(i,j,0,0), pm(i,j,0), pn(i,j,0)) : zero;
+            return {inv_adv, wave};
         });
     } // mfi
 
     // A rank owning no boxes never calls eval and leaves its local maximum at
     // std::numeric_limits<Real>::lowest(); the MPI max repairs that, and every test below
     // is against the reduced values, which are identical on every rank.
-    Real inv_adv = amrex::get<0>(reduce_data.value(reduce_op));
-    ParallelDescriptor::ReduceRealMax(inv_adv);
-    const Real inv_bt = max_gravity_wave_rate(level);
+    const auto limits = reduce_data.value(reduce_op);
+    Real rates[2] = {amrex::get<0>(limits), amrex::get<1>(limits)};
+    ParallelDescriptor::ReduceRealMax(rates, 2);
+    const Real inv_adv = rates[0];
+    const Real inv_bt = rates[1];
 
     // Guard both divisions rather than letting them produce inf: inv_adv is zero for any
     // quiescent start, and inv_bt is zero for a level that is entirely land.
