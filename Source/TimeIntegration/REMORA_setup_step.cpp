@@ -1,8 +1,74 @@
 #include <REMORA.H>
 #include <REMORA_BitwiseDiff.H>
 #include <REMORA_BoxLocalLoops.H>
+#ifdef AMREX_USE_CUDA
+#include <type_traits>
+#endif
 
 using namespace amrex;
+
+#ifdef AMREX_USE_CUDA
+namespace {
+
+// The Coriolis and curvilinear updates read the same old velocities and
+// thickness. Keep their additions to momentum in order but evaluate the
+// two adjacent curvature fluxes locally instead of storing a volume.
+struct RotatingMomentum
+{
+    Array4<Real const> u, v, Hz, fomn, dndx, dmde;
+    Array4<Real> ru, rv;
+    int n;
+
+    template <int Dir>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    Real coriolis_flux (int i, int j, int k) const noexcept
+    {
+        const Real sum = Dir == 0 ? v(i,j,k,n)+v(i,j+1,k,n)
+                                  : u(i,j,k,n)+u(i+1,j,k,n);
+        return Real(0.5)*Hz(i,j,k)*fomn(i,j,0)*sum;
+    }
+
+    template <int Dir>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    Real curvature_flux (int i, int j, int k) const noexcept
+    {
+        const Real a = Real(0.5)*(v(i,j,k,n)+v(i,j+1,k,n));
+        const Real b = Real(0.5)*(u(i,j,k,n)+u(i+1,j,k,n));
+        const Real c = a*dndx(i,j,0);
+        const Real d = b*dmde(i,j,0);
+        const Real factor = Hz(i,j,k)*(c-d);
+        const Real velocity = Dir == 0 ? a : b;
+        // The original flux was rounded at the store before the face sum.
+#ifdef __CUDA_ARCH__
+        return static_cast<Real>(__dmul_rn(factor,velocity));
+#else
+        return factor*velocity;
+#endif
+    }
+
+    void apply (const Box& xbx, const Box& ybx) const
+    {
+        const auto f = *this;
+        ParallelFor(xbx, ybx,
+        [=] AMREX_GPU_DEVICE (int i, int j, int k)
+        {
+            Real r = f.ru(i,j,k,f.n);
+            r += Real(0.5)*(f.coriolis_flux<0>(i,j,k)+f.coriolis_flux<0>(i-1,j,k));
+            r += Real(0.5)*(f.curvature_flux<0>(i,j,k)+f.curvature_flux<0>(i-1,j,k));
+            f.ru(i,j,k,f.n) = r;
+        },
+        [=] AMREX_GPU_DEVICE (int i, int j, int k)
+        {
+            Real r = f.rv(i,j,k,f.n);
+            r -= Real(0.5)*(f.coriolis_flux<1>(i,j,k)+f.coriolis_flux<1>(i,j-1,k));
+            r -= Real(0.5)*(f.curvature_flux<1>(i,j,k)+f.curvature_flux<1>(i,j-1,k));
+            f.rv(i,j,k,f.n) = r;
+        });
+    }
+};
+
+} // namespace
+#endif
 
 /**
  * @param[in   ] lev     level to operate on
@@ -579,20 +645,24 @@ REMORA::setup_step (int lev, Real time, Real dt_lev)
             t3dmix2(bx, S_new.array(mfi,itrac), S_old.array(mfi,itrac), diff2_arr_scalar, Hz, z_r, pm, pn, metu, metv, msku, mskv, dt_lev, 1, N);
         }
 
-        if (solverChoice.use_coriolis) {
-            //-----------------------------------------------------------------------
-            // coriolis
-            //-----------------------------------------------------------------------
-            //
-            // ru, rv updated
-            // In ROMS, coriolis is the first (un-ifdefed) thing to happen in rhs3d_tile, which gets called after t3dmix
-            coriolis(xbx, ybx, uold, vold, ru, rv, Hz, fomn, nrhs, nrhs);
-        }
-
-        if (solverChoice.use_curvilinear_grid) {
-            Array4<Real const> const& dndx = vec_dndx[lev]->const_array(mfi);
-            Array4<Real const> const& dmde = vec_dmde[lev]->const_array(mfi);
-            curvilinear(bx, xbx, ybx, uold, vold, ru, rv, Hz, dndx, dmde, nrhs, nrhs);
+#ifdef AMREX_USE_CUDA
+        const bool combine = Gpu::inLaunchRegion() && std::is_same_v<Real,double> &&
+                             solverChoice.use_coriolis && solverChoice.use_curvilinear_grid;
+        if (combine) {
+            const RotatingMomentum terms{uold, vold, Hz, fomn,
+                vec_dndx[lev]->const_array(mfi), vec_dmde[lev]->const_array(mfi), ru, rv, nrhs};
+            terms.apply(xbx, ybx);
+        } else
+#endif
+        {
+            if (solverChoice.use_coriolis) {
+                coriolis(xbx, ybx, uold, vold, ru, rv, Hz, fomn, nrhs, nrhs);
+            }
+            if (solverChoice.use_curvilinear_grid) {
+                Array4<Real const> const& dndx = vec_dndx[lev]->const_array(mfi);
+                Array4<Real const> const& dmde = vec_dmde[lev]->const_array(mfi);
+                curvilinear(bx, xbx, ybx, uold, vold, ru, rv, Hz, dndx, dmde, nrhs, nrhs);
+            }
         }
 
 #ifdef REMORA_USE_NETCDF
