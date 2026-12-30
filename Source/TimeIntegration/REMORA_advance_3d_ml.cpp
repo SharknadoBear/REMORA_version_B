@@ -1,4 +1,5 @@
 #include <REMORA.H>
+#include <REMORA_BoxLocalLoops.H>
 
 using namespace amrex;
 
@@ -40,6 +41,10 @@ void REMORA::advance_3d_ml (int lev, Real dt_lev, bool skip_wvel)
         amrex::FillBoundary(Vector<MultiFab*>{vec_ubar[lev].get(), vec_vbar[lev].get()},
                             geom[lev].periodicity());
     } else {
+#ifdef AMREX_USE_GPU
+        OrderedPatchLoops local(grids[lev].size(), geom[lev].periodicity());
+        local.start(can_order_fine_fills(lev));
+#endif
         FillPatchNoBC(lev, t_old[lev], *vec_ubar[lev], GetVecOfPtrs(vec_ubar), bdy_ubar(),0,true,false);
         FillPatchNoBC(lev, t_old[lev], *vec_vbar[lev], GetVecOfPtrs(vec_vbar), bdy_vbar(),0,true,false);
     }

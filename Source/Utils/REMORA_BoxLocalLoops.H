@@ -9,6 +9,36 @@
 #include <utility>
 
 #ifdef AMREX_USE_GPU
+/** \brief Restore normal waits around generic interpolation inside an
+ *  ordered fill batch. These paths may own short-lived MultiFab storage.
+ *  Let the GPU finish reading it before the function releases it.
+ */
+class SynchronousFill
+{
+public:
+    SynchronousFill ()
+        : active(amrex::Gpu::inStreamOrderedRegion() && amrex::Gpu::inNoSyncRegion())
+    {
+        if (active) {
+            amrex::Gpu::streamSynchronize();
+            amrex::Gpu::setNoSyncRegion(false);
+        }
+    }
+    ~SynchronousFill ()
+    {
+        if (active) {
+            amrex::Gpu::streamSynchronize();
+            amrex::Gpu::setNoSyncRegion(true);
+        }
+    }
+
+    SynchronousFill (const SynchronousFill&) = delete;
+    SynchronousFill& operator= (const SynchronousFill&) = delete;
+
+private:
+    bool active;
+};
+
 /** \brief Batch local loops on an isolated, nonperiodic patch. All temporaries
  *  must be stream-ordered or remain alive through finish(). Wait before any
  *  host-side forcing update, communication or external physics callback.

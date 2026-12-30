@@ -83,7 +83,8 @@ bool fill_interior_ghosts (MultiFab& dst, const MultiFab& fine, int comp, int nc
                           Real time, const Geometry& cg, const Geometry& fg,
                           const IntVect& ratio, const Interpolater* mapper)
 {
-    if (!Gpu::inLaunchRegion() || Gpu::inNoSyncRegion() || ParallelDescriptor::NProcs() != 1
+    if (!Gpu::inLaunchRegion() || (Gpu::inNoSyncRegion() && !Gpu::inStreamOrderedRegion())
+        || ParallelDescriptor::NProcs() != 1
         || cg.isAnyPeriodic() || fg.isAnyPeriodic() || ratio[2] != 1
         || fine.boxArray().size() != 1 || cmf[0]->boxArray().size() != 1
         || cmf[1]->boxArray() != cmf[0]->boxArray() || dst.boxArray() != fine.boxArray()
@@ -156,12 +157,12 @@ bool fill_interior_ghosts (MultiFab& dst, const MultiFab& fine, int comp, int nc
                 amrex::face_cons_linear_face_interp(i,j,k,n,dest,coarse,{},ratio,dom,2);
             }
         });
-        Gpu::streamSynchronize();
+        Gpu::streamSyncUnlessNoSync();
         return true;
     }
     if (cell) {
         fill_cell_band(valid,ng,ratio,nc,dom,coarse,dest);
-        Gpu::streamSynchronize();
+        Gpu::streamSyncUnlessNoSync();
         return true;
     }
     FArrayBox stage(outer, nc, The_Async_Arena());
@@ -189,7 +190,7 @@ bool fill_interior_ghosts (MultiFab& dst, const MultiFab& fine, int comp, int nc
                 : amrex::face_linear_interp_safe_y(i,j,k,n,aligned,ratio);
         }
     });
-    Gpu::streamSynchronize();
+    Gpu::streamSyncUnlessNoSync();
     return true;
 }
 
@@ -557,6 +558,9 @@ void fill_two_levels (MultiFab& mf, Real time, const Vector<MultiFab*>& cmf,
                       const Vector<BCRec>& bcs, int bccomp, int cache_mode)
 {
     auto standard = [&] {
+#ifdef AMREX_USE_GPU
+        SynchronousFill sync;
+#endif
         amrex::FillPatchTwoLevels(mf, mf.nGrowVect(), IntVect(0), time, cmf, ct, fmf, ft,
                                   comp, comp, nc, cg, fg, ratio, mapper, bcs, bccomp);
     };
@@ -587,6 +591,25 @@ void fill_two_levels (MultiFab& mf, Real time, const Vector<MultiFab*>& cmf,
     standard();
 }
 } // namespace
+
+// Only persistent level data and stream-ordered scratch participate in
+// these fills. A nonperiodic one-box parent needs no periodic ghost copy.
+bool
+REMORA::can_order_fine_fills (int lev) const
+{
+#ifdef AMREX_USE_CUDA
+    return lev > 0 && Gpu::inLaunchRegion() && !Gpu::inNoSyncRegion()
+        && ParallelDescriptor::NProcs() == 1 && cf_2d_fill_cache == 1
+        && cf_width == 0 && cf_set_width == 0
+        && grids[lev-1].size() == 1 && !geom[lev-1].isAnyPeriodic()
+        && grids[lev].size() == 1 && !geom[lev].isAnyPeriodic()
+        && refRatio(lev-1)[2] == 1 && grids[lev][0].coarsenable(refRatio(lev-1))
+        && geom[lev].Domain().contains(amrex::grow(grids[lev][0],IntVect(NGROW+1,NGROW+1,0)));
+#else
+    amrex::ignore_unused(lev);
+    return false;
+#endif
+}
 
 /**
  * Coarse data ready for a coarse-to-fine interpolation (FillPatchTwoLevels,

@@ -1,6 +1,7 @@
 #include <iomanip>
 #include <REMORA_InterfaceVelocity.H>
 #include <REMORA.H>
+#include <REMORA_BoxLocalLoops.H>
 #include <REMORA_PhysBCFunct.H>
 #include <REMORA_BitwiseDiff.H>
 
@@ -280,6 +281,10 @@ REMORA::cf_interface_flux_at (int lev, Real time, Vector<CFInterfaceFlux>& store
         FPr_Dubar[lev-1].SetPoints();
         FPr_Dvbar[lev-1].SetPoints();
     }
+    // Both flux arrays and the fill masks stay live through the group
+    // averages. Build the point lists above before disabling host waits.
+    OrderedPatchLoops local(grids[lev].size(), geom[lev].periodicity());
+    local.start(can_order_fine_fills(lev));
 #endif
     form(*c.u, *c.v);
 

@@ -27,6 +27,16 @@ REMORA::setup_step (int lev, Real time, Real dt_lev)
 
     [[maybe_unused]] int nvars = S_old.nComp();
 
+    const BoxArray&            ba = S_old.boxArray();
+    const DistributionMapping& dm = S_old.DistributionMap();
+#ifdef AMREX_USE_GPU
+    // Each aligned child reads a frozen parent. The velocity copy, force
+    // clears and optional first-step copies follow its halo fills in order.
+    OrderedPatchLoops local(ba.size(), geom[lev].periodicity());
+    const bool local_fills = can_order_fine_fills(lev);
+    local.start(local_fills);
+#endif
+
     // Fill ghost cells/faces at old time
     FillPatchNoBC(lev, time, *cons_old[lev], cons_old, BdyVars::t,0,true,true, cons_old, cons_new);
     FillPatchNoBC(lev, time, *xvel_old[lev], xvel_old, BdyVars::u,0,true,true, xvel_old, xvel_new);
@@ -39,9 +49,6 @@ REMORA::setup_step (int lev, Real time, Real dt_lev)
     }
 
     //////////    //pre_step3d corrections to boundaries
-
-    const BoxArray&            ba = S_old.boxArray();
-    const DistributionMapping& dm = S_old.DistributionMap();
 
     const int nrhs  = 0;
     int nstp  = 0;
@@ -173,6 +180,9 @@ REMORA::setup_step (int lev, Real time, Real dt_lev)
         MultiFab::Copy(W_new,W_old,0,0,W_new.nComp(),W_new.nGrowVect());
     }
 
+#ifdef AMREX_USE_GPU
+    local.finish();
+#endif
     // Refresh the atmospheric forcing fields feeding the bulk-flux path.
     //
     // A coupled run needs this too. The driver supplies only the lanes its
@@ -202,7 +212,6 @@ REMORA::setup_step (int lev, Real time, Real dt_lev)
                                    DriverUsesStateForcing(driver_atmos_forcing_mode)));
 
 #ifdef AMREX_USE_GPU
-    OrderedPatchLoops local(ba.size(), geom[lev].periodicity());
     local.start(!solverChoice.bulk_fluxes);
 #endif
 
@@ -416,10 +425,13 @@ REMORA::setup_step (int lev, Real time, Real dt_lev)
         }
     }
 #ifdef AMREX_USE_GPU
-    local.finish();
+    if (!local_fills) { local.finish(); }
 #endif
     FillPatch(lev, time, *vec_bustr[lev].get(), GetVecOfPtrs(vec_bustr), u2d_simple_bc(), BdyVars::null,0,true,false);
     FillPatch(lev, time, *vec_bvstr[lev].get(), GetVecOfPtrs(vec_bvstr), v2d_simple_bc(), BdyVars::null,0,true,false);
+#ifdef AMREX_USE_GPU
+    local.finish();
+#endif
 
     if (solverChoice.vert_mixing_type == VertMixingType::analytic) {
         // Update Akv if using analytic mixing

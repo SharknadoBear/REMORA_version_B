@@ -1766,6 +1766,9 @@ public:
      *  periodic images then leave those fields alone */
     bool cf_2d_interior (int lev) const;
 
+    /** \brief Whether a local fine fill can run on one ordered GPU stream. */
+    bool can_order_fine_fills (int lev) const;
+
     /** \brief advance_2d's three fine-level barotropic fills, one FillPatch each */
     void fill_2d_from_parent (int lev, amrex::Real time, int knew, int know, amrex::Real dt2d,
                               const amrex::MultiFab& ubar_know, const amrex::MultiFab& vbar_know,

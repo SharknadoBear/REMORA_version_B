@@ -50,13 +50,14 @@ void fill_aligned_faces (MultiFab& fine, MultiFab const& old_data, MultiFab cons
         }
         interp_face_reg(i,j,k,ratio,dst,0,donor,scratch,N,dom,Dir);
     });
-    Gpu::streamSynchronize();
+    Gpu::streamSyncUnlessNoSync();
 }
 }
 
 bool REMORAFillPatcher::FillAlignedSet (MultiFab& mf, Real a, Real b)
 {
-    if (!Gpu::inLaunchRegion() || Gpu::inNoSyncRegion() || ParallelDescriptor::NProcs() != 1
+    if (!Gpu::inLaunchRegion() || (Gpu::inNoSyncRegion() && !Gpu::inStreamOrderedRegion())
+        || ParallelDescriptor::NProcs() != 1
         || m_nghost_subset != 0 || m_interp != &face_cons_linear_interp
         || m_ratio[2] != 1 || m_fgeom.isAnyPeriodic()
         || m_cgeom.isAnyPeriodic() || m_fba.size() != 1 || mf.boxArray() != m_fba

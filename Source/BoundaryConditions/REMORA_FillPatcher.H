@@ -3,6 +3,7 @@
 
 #include <REMORA_Constants.H>
 #include <REMORA_MaskPoints.H>
+#include <REMORA_BoxLocalLoops.H>
 #include <AMReX_FillPatchUtil.H>
 #include <AMReX_Interp_C.H>
 #include <AMReX_MFInterp_C.H>
@@ -194,6 +195,9 @@ REMORAFillPatcher::Fill (amrex::MultiFab& mf, amrex::Real time,
     if (mask_val == m_set_mask && FillAlignedSet(mf, fac_old, fac_new)) { return; }
 #endif
 
+#ifdef AMREX_USE_GPU
+    SynchronousFill sync;
+#endif
     // Coarse MF to hold time interpolated data
     amrex::MultiFab crse_data_time_interp(m_cf_crse_data_old->boxArray(),
                                           m_cf_crse_data_old->DistributionMap(),

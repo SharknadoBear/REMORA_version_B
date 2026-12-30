@@ -4,6 +4,7 @@
 
 #include <REMORA_prob_common.H>
 #include <REMORA.H>
+#include <REMORA_BoxLocalLoops.H>
 #include <REMORA_MaskedAverageDown.H>
 #include <REMORA_LatLonRegridMath.H>
 #include <REMORA_PeriodicImage.H>
@@ -1231,6 +1232,11 @@ REMORA::set_analytic_vmix(int lev) {
 void
 REMORA::set_vmix_background (int lev)
 {
+#ifdef AMREX_USE_GPU
+    // The independent writes use different ghost widths. Keep both setVal
+    // overloads and wait once before the user-supplied mixing routine.
+    Gpu::SyncAtExitOnly sync;
+#endif
     vec_Akv[lev]->setVal(solverChoice.Akv_bak);
     for (int n = 0; n < NAT; n++) {
         vec_Akt[lev]->setVal(solverChoice.Akt_bak[n], n, 1);
@@ -1246,6 +1252,10 @@ void
 REMORA::fill_vmix_ghosts (int lev)
 {
     Real time = zero;
+#ifdef AMREX_USE_GPU
+    OrderedPatchLoops local(grids[lev].size(), geom[lev].periodicity());
+    local.start(can_order_fine_fills(lev));
+#endif
     FillPatch(lev, time, *vec_Akv[lev], GetVecOfPtrs(vec_Akv), zvel_bc(), BdyVars::null,
               0, true, false);
     for (int n = 0; n < NAT; n++) {
