@@ -212,7 +212,23 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
     //Only used locally, probably should be rearranged into FArrayBox declaration
     MultiFab mf_DC (ba,dm,1,IntVect(NGROW,NGROW,NGROW-1)); //2d missing j coordinate
 
+    // The vertical transport workspace must outlive any ordered fills.
+    MultiFab mf_W(convert(ba,IntVect(0,0,1)),dm,1,IntVect(NGROW+1,NGROW+1,0));
 #ifdef AMREX_USE_GPU
+    // Keep the velocity and tracer fills ordered on an isolated fine
+    // patch. End the group before any host-side boundary or river update.
+    bool batch_velocity = can_order_fine_fills(lev);
+    bool batch_tracers = batch_velocity;
+#if defined(AMREX_USE_CUDA) && defined(REMORA_USE_NETCDF)
+    batch_velocity = batch_velocity && !solverChoice.do_rivers;
+    if (batch_tracers && solverChoice.boundary_from_netcdf) {
+        const Real t = t_old[lev];
+        batch_velocity = batch_velocity &&
+            can_defer_boundary_fill(lev, mf_u, t, xvel_bc(), BdyVars::u, 1) &&
+            can_defer_boundary_fill(lev, mf_v, t, yvel_bc(), BdyVars::v, 1);
+        batch_tracers = can_defer_boundary_fill(lev, mf_cons, t, BCVars::cons_bc, BdyVars::t, ncons);
+    }
+#endif
     OrderedPatchLoops local(ba.size(), geom[lev].periodicity());
     local.start();
 #endif
@@ -317,7 +333,7 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
     (*physbcs[lev])(mf_u,*mf_msku,0,1,mf_u.nGrowVect(),t_old[lev],xvel_bc(),0,*xvel_old[lev]);
     (*physbcs[lev])(mf_v,*mf_mskv,0,1,mf_v.nGrowVect(),t_old[lev],yvel_bc(),0,*yvel_old[lev]);
 #ifdef AMREX_USE_GPU
-    local.finish();
+    if (!batch_velocity) { local.finish(); }
 #endif
 
 #ifdef REMORA_USE_NETCDF
@@ -332,7 +348,6 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
         river_source_transport->update_interpolated_to_time(model_time(t_old[lev]));
     }
 #endif
-    MultiFab mf_W(convert(ba,IntVect(0,0,1)),dm,1,IntVect(NGROW+1,NGROW+1,0));
 #ifdef AMREX_USE_GPU
     local.start();
 #endif
@@ -408,7 +423,23 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
 
     // compute_W fills whole columns of the valid region and the first ghost ring; keep the
     // rest of the ghost cells defined.
-    mf_W.setBndry(zero);
+#ifdef AMREX_USE_CUDA
+    if (Gpu::inStreamOrderedRegion() && ba.size() == 1 && ParallelDescriptor::NProcs() == 1 &&
+        ba[0].smallEnd(2) == 0 && ba[0].bigEnd(2) == N) {
+        // Clear the horizontal halo without copying a list of boxes from
+        // the host. Each thread owns a complete column of interfaces.
+        const auto w = mf_W.array(0);
+        const auto valid = makeSlab(ba[0],2,0);
+        ParallelFor(grow(valid,mf_W.nGrowVect()), [=] AMREX_GPU_DEVICE (int i,int j,int) {
+            if (!valid.contains(i,j,0)) {
+                for (int k = 0; k <= N+1; ++k) { w(i,j,k) = zero; }
+            }
+        });
+    } else
+#endif
+    {
+        mf_W.setBndry(zero);
+    }
 #ifdef AMREX_USE_OMP
 #pragma omp parallel if (Gpu::notInLaunchRegion())
 #endif
@@ -748,9 +779,12 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
         }
     } // MFiter
 #ifdef AMREX_USE_GPU
-    local.finish();
+    if (!batch_tracers) { local.finish(); }
 #endif
     FillPatch(lev, t_old[lev], *cons_new[lev], cons_new, BCVars::cons_bc, BdyVars::t,0,true,false,0,0,dt_lev,*cons_old[lev]);
+#ifdef AMREX_USE_GPU
+    local.finish();
+#endif
 
 #ifdef REMORA_USE_NETCDF
     // Nudge every tracer that was given a climatology toward it. temp and salt are just
