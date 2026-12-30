@@ -377,6 +377,24 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
         }
     }
 
+#ifdef AMREX_USE_CUDA
+    const bool pair_tracers = ncons >= 2 && !solverChoice.do_rivers && nrhs == 0 && nnew == 0 &&
+        remora_tracer::inline_vertical(N) && std::is_same_v<Real,double>;
+
+    // The level-wide AMReX register accepts a flux callback and reads
+    // only the faces on a level interface. Use it on one aligned patch
+    // per level where no other box can add to the same coarse cell.
+    const bool direct_register = refluxing && pair_tracers && !defer_fine_add
+        && ParallelDescriptor::NProcs() == 1 && finest_level == 1
+        && grids[0].size() == 1 && grids[1].size() == 1 && ba.size() == 1
+        && !geom[0].isAnyPeriodic() && ref_ratio[0][2] == 1
+        && amrex::refine(amrex::coarsen(grids[1][0],ref_ratio[0]),ref_ratio[0]) == grids[1][0];
+    remora_tracer::HorizontalFaces interface_faces;
+#else
+    constexpr bool direct_register = false;
+#endif
+    const bool store_faces = refluxing && !direct_register;
+
 #ifdef AMREX_USE_OMP
 #pragma omp parallel if (Gpu::notInLaunchRegion())
 #endif
@@ -403,7 +421,7 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
 
         // Advective tracer fluxes for the coarse-fine correction, all components at once.
         FArrayBox fab_fx_reg, fab_fy_reg, fab_fz_reg;
-        if (refluxing) {
+        if (store_faces) {
             fab_fx_reg.resize(surroundingNodes(bx,0), ncons, The_Async_Arena());
             fab_fy_reg.resize(surroundingNodes(bx,1), ncons, The_Async_Arena());
             fab_fz_reg.resize(surroundingNodes(bx,2), ncons, The_Async_Arena());
@@ -416,18 +434,16 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
         // rhs_t_3d
         //-----------------------------------------------------------------------
         //
-        // Both tracers use the same face transports and W. Write each
-        // component of the flux register before the existing coarse and
-        // fine corrections. Rivers still need separate face updates.
+        // Both tracers use the same face transports and W.
+        // Rivers still need separate face updates.
         int paired = 0;
 #ifdef AMREX_USE_CUDA
-        if (ncons >= 2 && !solverChoice.do_rivers && nrhs == 0 && nnew == 0 &&
-            remora_tracer::inline_vertical(N) && std::is_same_v<Real,double>) {
+        if (pair_tracers) {
             paired = 2;
             const auto old = mf_sstore->const_array(mfi);
             const auto current = mf_cons.array(mfi);
             remora_tracer::RefluxFaces reg;
-            if (refluxing) {
+            if (store_faces) {
                 reg = {fab_fx_reg.array(), fab_fy_reg.array(),
                        geom[lev].CellSize(0), geom[lev].CellSize(1)};
             }
@@ -435,6 +451,9 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
             const auto faces = remora_tracer::horizontal(
                 bx, geom[lev].Domain(), geom[0].data(), solverChoice.tracer_Hadv_scheme,
                 0, old, Huon, Hvom, msku, mskv, scratch, false, reg);
+            // This path holds views of sstore, masks and transports only.
+            // All of them stay unchanged through the register update.
+            if (direct_register) { interface_faces = faces; }
             remora_tracer::advect_tile<2>(bx, faces,
             [=] AMREX_GPU_DEVICE (int i, int j, int k, int n,
                                   Real xlo, Real xhi, Real ylo, Real yhi)
@@ -464,11 +483,11 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
             Array4<Real> const& sstore = mf_sstore->array(mfi, i_comp);
             rhs_t_3d(lev,bx, mf_cons.array(mfi,i_comp), sstore, Huon, Hvom,
                      Hz, pn, pm, W, FC, mskr, msku, mskv, river_pos, river_source, nrhs, nnew, N,dt_lev,
-                     refluxing ? fab_fx_reg.array(i_comp) : Array4<Real>(),
-                     refluxing ? fab_fy_reg.array(i_comp) : Array4<Real>());
+                     store_faces ? fab_fx_reg.array(i_comp) : Array4<Real>(),
+                     store_faces ? fab_fy_reg.array(i_comp) : Array4<Real>());
         }
 
-        if (refluxing) {
+        if (store_faces) {
             std::array<FArrayBox const*, AMREX_SPACEDIM> flux
                 { &fab_fx_reg, &fab_fy_reg, &fab_fz_reg };
             const Real* dx = geom[lev].CellSize();
@@ -494,6 +513,35 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
             if (!Gpu::inStreamOrderedRegion()) { Gpu::streamSynchronize(); }
         }
     } // mfi
+
+#ifdef AMREX_USE_CUDA
+    if (direct_register) {
+        const auto f = interface_faces;
+        const Real* dx = geom[lev].CellSize();
+        const Real xscale = dx[0], yscale = dx[1];
+        const auto flux = [=] AMREX_GPU_DEVICE (int, int d, int i, int j, int k, int n) noexcept -> Real {
+            if (d == 2) { return zero; }
+            const Array4<Real const> q(f.gx.q,n);
+            const auto value = [=] (auto up3) {
+                if (d == 0) {
+                    auto g = f.gx;
+                    g.q = q;
+                    return remora_tracer::face_flux<0>(i,j,k,up3,q,f.u,g);
+                } else {
+                    auto g = f.gy;
+                    g.q = q;
+                    return remora_tracer::face_flux<1>(i,j,k,up3,q,f.v,g);
+                }
+            };
+            const Real x = f.upstream3 ? value(std::integral_constant<int,1>{})
+                                       : value(std::integral_constant<int,0>{});
+            // Match the product rounded into the stored flux FAB.
+            return remora_tracer::rounded_product(x,d == 0 ? xscale : yscale);
+        };
+        if (lev < finest_level) { getAdvFluxReg(lev+1)->CrseAdd(flux, dx, dt_lev, 0, ncons); }
+        if (lev > 0) { getAdvFluxReg(lev)->FineAdd(flux, dx, fine_add_dt, 0, ncons); }
+    }
+#endif
 
     if (defer_fine_add) {
         const Real* dx = geom[lev].CellSize();
