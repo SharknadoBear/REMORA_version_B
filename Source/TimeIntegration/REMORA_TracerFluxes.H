@@ -239,9 +239,10 @@ inline void advect_tile (amrex::Box const& bx, HorizontalFaces const& faces,
     constexpr int threads = nx*ny;
     const int nbx = (bx.length(0)+nx-2)/(nx-1);
     const int nby = (bx.length(1)+ny-2)/(ny-1);
+    const int nz = bx.length(2);
     const auto lo = amrex::lbound(bx);
     AnyCTO(TypeList<CompileTimeOptions<0,1>>{}, {faces.upstream3},
-    [&] (auto const& f) { amrex::launch<threads>(nbx*nby*bx.length(2), Gpu::gpuStream(), f); },
+    [&] (auto const& f) { amrex::launch<threads>(nbx*nby*nz, Gpu::gpuStream(), f); },
     [=] AMREX_GPU_DEVICE (auto up3) noexcept
     {
         __shared__ Real fx[Count][threads];
@@ -250,8 +251,13 @@ inline void advect_tile (amrex::Box const& bx, HorizontalFaces const& faces,
         const int tx = tid % nx, ty = tid / nx;
         const int b = static_cast<int>(blockIdx.x);
         const int i = lo.x + (b % nbx)*(nx-1) + tx;
-        const int j = lo.y + ((b / nbx) % nby)*(ny-1) + ty;
-        const int k = lo.z + b / (nbx*nby);
+        // The paired update reads several consecutive vertical levels.
+        // Keep x tiles contiguous and visit the next level of this row
+        // before moving north. Tile ownership and the face order are unchanged.
+        const int by = Count == 2 ? b / (nbx*nz) : (b / nbx) % nby;
+        const int bz = Count == 2 ? (b / nbx) % nz : b / (nbx*nby);
+        const int j = lo.y + by*(ny-1) + ty;
+        const int k = lo.z + bz;
         const bool own_x = tx < nx-1 && i <= hi.x;
         const bool own_y = ty < ny-1 && j <= hi.y;
         #pragma unroll
