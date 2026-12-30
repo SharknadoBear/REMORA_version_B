@@ -6,6 +6,7 @@
 #include <REMORA_BoxLocalLoops.H>
 #include <REMORA_MaskPoints.H>
 #include <REMORA_InterfaceVelocity.H>
+#include <REMORA_BoundaryCorners.H>
 #include <AMReX_Interp_C.H>
 #include <AMReX_MFInterp_C.H>
 
@@ -1135,9 +1136,9 @@ REMORA::replay_cf_2d_fills (int lev, Real time, int knew, int know, Real dt2d,
                     {fu->const_array(b), fv->const_array(b)},
                     {vec_msku[lev]->const_array(b), vec_mskv[lev]->const_array(b)},
                     mfs[2]->box(b), know};
-                ParallelFor(end, op);
+                ParallelFor<remora_boundary::strip_threads>(end, op);
             } else {
-                ParallelFor(end, replay);
+                ParallelFor<remora_boundary::strip_threads>(end, replay);
             }
         }
         if (combine) {

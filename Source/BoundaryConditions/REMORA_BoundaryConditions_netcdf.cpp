@@ -42,7 +42,7 @@ void fill_opposing_edges (int dir, int merged_type, const Box& low, const Box& h
         && high.smallEnd(dir) - low.bigEnd(dir) > 4) {
         AnyCTO(TypeList<CompileTimeOptions<0,REMORABCType::flather,REMORABCType::chapman>>{},
                {merged_type},
-               [&] (auto const& a, auto const& b) { ParallelFor(low, high, a, b); },
+               [&] (auto const& a, auto const& b) { ParallelFor<remora_boundary::strip_threads>(low, high, a, b); },
                apply_low, apply_high);
         return;
     }

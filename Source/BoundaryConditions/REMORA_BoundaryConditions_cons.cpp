@@ -248,7 +248,7 @@ void REMORAPhysBCFunct::impose_cons_bcs (const Array4<Real>& dest_arr, const Box
     if (!is_periodic_in_x or bccomp == BCVars::foextrap_bc(m_ncons))
     {
         // Populate ghost cells on lo-x and hi-x domain boundaries
-        ParallelFor(bx_xlo & dest_arr_box, ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
+        ParallelFor<remora_boundary::strip_threads>(bx_xlo & dest_arr_box, ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
                 if (y_pass_replaces(j, j_lo_ghost, j_hi_ghost, bc_ptr[n])) { return; }
                 const int bcc = bccomp + n;
                 const bool masked = (bcc < ncons_wall || bcc == zeta_bccomp)
@@ -288,7 +288,7 @@ void REMORAPhysBCFunct::impose_cons_bcs (const Array4<Real>& dest_arr, const Box
     if (!is_periodic_in_y or bccomp == BCVars::foextrap_bc(m_ncons))
     {
         // Populate ghost cells on lo-y and hi-y domain boundaries
-        ParallelFor(
+        ParallelFor<remora_boundary::strip_threads>(
             bx_ylo & dest_arr_box, ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
                 const int bcc = bccomp + n;
                 const bool masked = (bcc < ncons_wall || bcc == zeta_bccomp)

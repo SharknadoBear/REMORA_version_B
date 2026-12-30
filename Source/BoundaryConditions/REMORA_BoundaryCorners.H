@@ -8,6 +8,14 @@
 
 namespace remora_boundary {
 
+// Narrow horizontal strips expose few thread blocks at the volume launch
+// size. Use one warp on CUDA. The host overload ignores the block size.
+#if defined(AMREX_USE_GPU) && !defined(AMREX_USE_CUDA)
+inline constexpr int strip_threads = AMREX_GPU_MAX_THREADS;
+#else
+inline constexpr int strip_threads = 32;
+#endif
+
 /** \brief Conditions that assign the normal velocity on a domain face before the file fill. */
 inline bool sets_face (int type)
 {
@@ -42,7 +50,7 @@ inline void prescribed_normal (amrex::Box const& lo, amrex::Box const& lo_ghost,
         ends[b] = count;
     }
     if (!count) { return; }
-    ParallelFor(count, [=] AMREX_GPU_DEVICE (Long p)
+    ParallelFor<strip_threads>(count, [=] AMREX_GPU_DEVICE (Long p)
     {
         int b = 0;
         while (p >= ends[b]) { ++b; }
@@ -77,7 +85,7 @@ inline void fill_corners (amrex::Array4<amrex::Real> const& a,
             ends[b] = count;
         }
         if (count == 0) { return; }
-        ParallelFor(count, [=] AMREX_GPU_DEVICE (Long p)
+        ParallelFor<strip_threads>(count, [=] AMREX_GPU_DEVICE (Long p)
         {
             int b = 0;
             while (p >= ends[b]) { ++b; }
