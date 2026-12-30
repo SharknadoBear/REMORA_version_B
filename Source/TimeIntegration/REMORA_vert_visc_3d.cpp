@@ -63,11 +63,6 @@ REMORA::vert_visc_3d (const Box& phi_bx, const int ioff, const int joff,
 
     AMREX_ASSERT(phi_bx.smallEnd(2) == 0 && phi_bx.bigEnd(2) == N);
 
-    // Tile-private scratch for the elimination: CF and DC on the interior w-levels 1..N
-    FArrayBox fab(phi_bx, 2, The_Async_Arena());
-    auto const& CF = fab.array(0);
-    auto const& DC = fab.array(1);
-
     const Box bx2d = makeSlab(phi_bx,2,0);
     const Real sixth = one / Real(6.0);
 
@@ -83,8 +78,8 @@ REMORA::vert_visc_3d (const Box& phi_bx, const int ioff, const int joff,
     const bool drag_uv = drag_implicit && face != 0;
 
     // The face values of Hz and Akv are formed where they are used.
-    // Both kernels walk each column in order: on the GPU one thread per column loops over
-    // the levels, on the CPU the level loop is outermost, so the loop over i vectorizes.
+    // Both sweeps walk each column in order. Share the arithmetic between the
+    // thread-local and tile-private storage paths.
 
     //
     //  Use conservative, parabolic spline reconstruction of vertical
@@ -92,13 +87,11 @@ REMORA::vert_visc_3d (const Box& phi_bx, const int ioff, const int joff,
     //  implicitly by solving a tridiagonal system: forward elimination over the
     //  interior w-levels k = 1..N, with zero flux at the bottom (k = 0).
     //
-    AnyCTO(TypeList<CompileTimeOptions<0,1,2>>{}, {face},
-    [&] (auto const& f) { ParallelFor(bx2d, N, f); },
-    [=] AMREX_GPU_DEVICE (int i, int j, int, int kk, auto face_c)
+    const auto eliminate = [=] AMREX_GPU_DEVICE (int i, int j, int k, Real CFm1, Real DCm1,
+                                                 Real& cf, Real& dc, auto face_c)
     {
         constexpr int IO = (face_c.value == 1) ? 1 : 0;
         constexpr int JO = (face_c.value == 2) ? 1 : 0;
-        const int k = kk+1;
         const Real Hzkm1 = face_avg<IO,JO>(Hz,i,j,k-1);
         const Real Hzk   = face_avg<IO,JO>(Hz,i,j,k  );
         const Real AKm1  = face_avg<IO,JO>(Akv,i,j,k-1);
@@ -114,39 +107,97 @@ REMORA::vert_visc_3d (const Box& phi_bx, const int ioff, const int joff,
         const Real CFk = sixth * Hzk   - dt_lev * AKp1 / Hzk;
         const Real BC  = third * (Hzkm1 + Hzk) + dt_lev * AK * (gam * oHzkm1 + oHz);
 
-        const Real CFm1 = (k == 1) ? zero : CF(i,j,k-1);
-        const Real DCm1 = (k == 1) ? zero : DC(i,j,k-1);
-
         const Real cff = one / (BC - FC * CFm1);
-        CF(i,j,k) = CFk * cff;
-        DC(i,j,k) = cff * (phi(i,j,k,nnew) - gam * phi(i,j,k-1,nnew) - FC * DCm1);
-    });
+        cf = CFk * cff;
+        dc = cff * (phi(i,j,k,nnew) - gam * phi(i,j,k-1,nnew) - FC * DCm1);
+    };
 
     //
     //  Backward substitution from the top (zero flux at k = N+1), then the update of
     //  cell k from the fluxes AK*DC at its two faces, as soon as both are final.
     //
-    AnyCTO(TypeList<CompileTimeOptions<0,1,2>>{}, {face},
-    [&] (auto const& f) { ParallelFor(bx2d, N+1, f); },
-    [=] AMREX_GPU_DEVICE (int i, int j, int, int kk, auto face_c)
+    const auto substitute = [=] AMREX_GPU_DEVICE (int i, int j, int k, Real cf, Real dc,
+                                                  Real DCp1, auto face_c) -> Real
     {
         constexpr int IO = (face_c.value == 1) ? 1 : 0;
         constexpr int JO = (face_c.value == 2) ? 1 : 0;
-        const int k = N - kk;
-        const Real DCp1 = (k == N) ? zero : DC(i,j,k+1);
-        Real DCk = zero;
-        if (k >= 1) {
-            DCk = DC(i,j,k) - CF(i,j,k) * DCp1;
-            DC(i,j,k) = DCk;
-        }
+        const Real DCk = (k >= 1) ? dc - cf * DCp1 : zero;
         const Real flux_top = DCp1 * face_avg<IO,JO>(Akv,i,j,k+1);
-        const Real flux_bot = DCk  * face_avg<IO,JO>(Akv,i,j,k  );
+        const Real Ak_bot   = face_avg<IO,JO>(Akv,i,j,k);
 
         const Real oHz = one / face_avg<IO,JO>(Hz,i,j,k);
         if (drag_uv && k == 0) {
             phi(i,j,k) = implicit_drag_factor(bstr(i,j,0), vel_old(i,j,0), dt_lev, oHz) * (phi(i,j,k) + dt_lev * oHz * flux_top);
         } else {
-            phi(i,j,k) += dt_lev * oHz * (flux_top - flux_bot);
+#if defined(__CUDA_ARCH__)
+            // The separate CUDA sweep rounds the top flux, then contracts
+            // the bottom product with the subtraction. Keep that order even
+            // when the next level reuses this interface as its top flux.
+            const Real divergence = std::fma(-DCk, Ak_bot, flux_top);
+#else
+            const Real divergence = flux_top - DCk * Ak_bot;
+#endif
+            phi(i,j,k) += dt_lev * oHz * divergence;
+        }
+        return DCk;
+    };
+
+#ifdef AMREX_USE_CUDA
+    // Bound the thread-local working set. The two arrays hold only the interior
+    // w-levels. The fixed loop bounds let the compiler address them statically.
+    // Preserve the zero fluxes and the original order in both directions.
+    if (Gpu::inLaunchRegion() && N <= 16) {
+        AnyCTO(TypeList<CompileTimeOptions<0,1,2>>{}, {face},
+        [&] (auto const& f) { ParallelFor(bx2d, f); },
+        [=] AMREX_GPU_DEVICE (int i, int j, int, auto face_c)
+        {
+            GpuArray<Real,16> cf, dc;
+            Real prev_cf = zero, prev_dc = zero;
+            AMREX_UNROLL_LOOP(16)
+            for (int k = 1; k <= 16; ++k) {
+                if (k <= N) {
+                    eliminate(i,j,k,prev_cf,prev_dc,cf[k-1],dc[k-1],face_c);
+                    prev_cf = cf[k-1];
+                    prev_dc = dc[k-1];
+                }
+            }
+            Real next_dc = zero;
+            AMREX_UNROLL_LOOP(16)
+            for (int k = 16; k >= 1; --k) {
+                if (k <= N) {
+                    next_dc = substitute(i,j,k,cf[k-1],dc[k-1],next_dc,face_c);
+                }
+            }
+            substitute(i,j,0,zero,zero,next_dc,face_c);
+        });
+        return;
+    }
+#endif
+
+    // Larger columns use tile-private scratch. On the CPU the outer level
+    // loop keeps the i loop available for vectorization.
+    FArrayBox fab(phi_bx, 2, The_Async_Arena());
+    auto const& CF = fab.array(0);
+    auto const& DC = fab.array(1);
+    AnyCTO(TypeList<CompileTimeOptions<0,1,2>>{}, {face},
+    [&] (auto const& f) { ParallelFor(bx2d, N, f); },
+    [=] AMREX_GPU_DEVICE (int i, int j, int, int kk, auto face_c)
+    {
+        const int k = kk+1;
+        const Real CFm1 = (k == 1) ? zero : CF(i,j,k-1);
+        const Real DCm1 = (k == 1) ? zero : DC(i,j,k-1);
+        eliminate(i,j,k,CFm1,DCm1,CF(i,j,k),DC(i,j,k),face_c);
+    });
+    AnyCTO(TypeList<CompileTimeOptions<0,1,2>>{}, {face},
+    [&] (auto const& f) { ParallelFor(bx2d, N+1, f); },
+    [=] AMREX_GPU_DEVICE (int i, int j, int, int kk, auto face_c)
+    {
+        const int k = N - kk;
+        const Real DCp1 = (k == N) ? zero : DC(i,j,k+1);
+        if (k >= 1) {
+            DC(i,j,k) = substitute(i,j,k,CF(i,j,k),DC(i,j,k),DCp1,face_c);
+        } else {
+            substitute(i,j,0,zero,zero,DCp1,face_c);
         }
     });
 }
