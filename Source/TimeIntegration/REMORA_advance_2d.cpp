@@ -163,6 +163,9 @@ void ParallelForXY (Box const& bx, Box const& by, F const& f)
 #endif
 }
 
+// In the tiled path the global scratch holds these coefficients after
+// the first predictor/corrector pair, until the next 3D advance.
+enum FastCoeff : int { viscosity_x_r, viscosity_y_r, viscosity_y_p, viscosity_x_p, coriolis_area, n_coeff };
 /** Components of the barotropic scratch MultiFab (REMORA::vec_scratch_2d) */
 enum ScratchComp : int { Dnew_comp, zwrk_comp, gzeta_comp, gzeta2_comp, gzetaSA_comp,
                          rhs_ubar_comp, rhs_vbar_comp, n_scratch_comps };
@@ -323,8 +326,9 @@ struct FreeSurfaceAndFluxes : ScratchFields
     // the tile grown by one computes it once for both. The x-flux is read on at most
     // [lo-1:hi+1] x [lo:hi] and the y-flux on [lo:hi] x [lo-1:hi+1]; the rest is computed
     // but not read.
+    template <bool Cached = false>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    void visc_rho (int i, int j) const noexcept
+    void visc_rho (int i, int j, Array4<Real const> const& coeff = {}) const noexcept
     {
         const Real cff = Real(0.5)*(zeta(i,j,0,krhs)+h(i,j,0)) * ( metr(i,j,0,MetricR::pmon_r) *
                                     ( (pn(i  ,j,0) + pn(i+1,j,0)) * ubar(i+1,j,0,krhs)-
@@ -332,10 +336,15 @@ struct FreeSurfaceAndFluxes : ScratchFields
                                                 metr(i,j,0,MetricR::pnom_r) *
                                     ( (pm(i,j  ,0) + pm(i,j+1,0)) * vbar(i,j+1,0,krhs)-
                                       (pm(i,j-1,0) + pm(i,j  ,0)) * vbar(i,j  ,0,krhs) ) );
-        const Real on_r = metr(i,j,0,MetricR::on_r);
-        const Real om_r = metr(i,j,0,MetricR::om_r);
-        flx(i,j,0,hUFx) = on_r * on_r * visc2_r(i,j,0) * cff;
-        flx(i,j,0,hVFe) = om_r * om_r * visc2_r(i,j,0) * cff;
+        if constexpr (Cached) {
+            flx(i,j,0,hUFx) = coeff(i,j,0,viscosity_x_r) * cff;
+            flx(i,j,0,hVFe) = coeff(i,j,0,viscosity_y_r) * cff;
+        } else {
+            const Real on_r = metr(i,j,0,MetricR::on_r);
+            const Real om_r = metr(i,j,0,MetricR::om_r);
+            flx(i,j,0,hUFx) = on_r * on_r * visc2_r(i,j,0) * cff;
+            flx(i,j,0,hVFe) = om_r * om_r * visc2_r(i,j,0) * cff;
+        }
     }
 
     // Psi points: the y-fluxes of u and the x-fluxes of v, both on [lo:hi+1]^2
@@ -393,8 +402,9 @@ struct FreeSurfaceAndFluxes : ScratchFields
     }
 
     // Both viscous fluxes at a psi point, on [lo:hi+1]^2, from one shared strain term
+    template <bool Cached = false>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    void visc_psi (int i, int j) const noexcept
+    void visc_psi (int i, int j, Array4<Real const> const& coeff = {}) const noexcept
     {
         const Real cff = mskp(i,j,0) * Real(0.125) *
                     ((zeta(i-1,j  ,0,krhs)+h(i-1,j  ,0)) + (zeta(i,j  ,0,krhs)+h(i,j  ,0))+
@@ -405,10 +415,15 @@ struct FreeSurfaceAndFluxes : ScratchFields
                      metp(i,j,0,MetricP::pnom_p)*
                      ((pm(i-1,j  ,0)+pm(i,j  ,0))*ubar(i,j  ,0,krhs)-
                       (pm(i-1,j-1,0)+pm(i,j-1,0))*ubar(i,j-1,0,krhs)));
-        const Real om_p = metp(i,j,0,MetricP::om_p);
-        const Real on_p = metp(i,j,0,MetricP::on_p);
-        flx(i,j,0,hUFe) = om_p*om_p*visc2_p(i,j,0)*cff;
-        flx(i,j,0,hVFx) = on_p*on_p*visc2_p(i,j,0)*cff;
+        if constexpr (Cached) {
+            flx(i,j,0,hUFe) = coeff(i,j,0,viscosity_y_p) * cff;
+            flx(i,j,0,hVFx) = coeff(i,j,0,viscosity_x_p) * cff;
+        } else {
+            const Real om_p = metp(i,j,0,MetricP::om_p);
+            const Real on_p = metp(i,j,0,MetricP::on_p);
+            flx(i,j,0,hUFe) = om_p*om_p*visc2_p(i,j,0)*cff;
+            flx(i,j,0,hVFx) = on_p*on_p*visc2_p(i,j,0)*cff;
+        }
     }
 
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
@@ -436,8 +451,13 @@ struct MomentumStep : ScratchFields
     Real g_half, mcff1, mcff2, mcff3;
     int krhs, kstp, knew, ptsk;
 
+    template <bool Cached>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    Real omn (int i, int j, int k) const noexcept { return metr(i,j,k,MetricR::omn); }
+    Real f_omn (int i, int j, Array4<Real const> const& coeff) const noexcept
+    {
+        if constexpr (Cached) { return coeff(i,j,0,coriolis_area); }
+        return fcor(i,j,0)*metr(i,j,0,MetricR::omn);
+    }
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
     Real on_u (int i, int j, int k) const noexcept { return metu(i,j,k,MetricU::on_u); }
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
@@ -486,13 +506,14 @@ struct MomentumStep : ScratchFields
         return rhs;
     }
 
-    template <class T1, class T2>
+    template <bool Cached = false, class T1, class T2>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    Real rhs_u_more (int i, int j, Real rhs, T1 cor, T2 curv) const noexcept
+    Real rhs_u_more (int i, int j, Real rhs, T1 cor, T2 curv,
+                     Array4<Real const> const& coeff = {}) const noexcept
     {
         if (cor.value) {
-            Real UFx_i   = Real(0.5) * (zeta(i  ,j,0,krhs)+h(i  ,j,0)) * (fcor(i  ,j,0)*omn(i  ,j,0)) * (vbar(i  ,j,0,krhs)+vbar(i  ,j+1,0,krhs));
-            Real UFx_im1 = Real(0.5) * (zeta(i-1,j,0,krhs)+h(i-1,j,0)) * (fcor(i-1,j,0)*omn(i-1,j,0)) * (vbar(i-1,j,0,krhs)+vbar(i-1,j+1,0,krhs));
+            Real UFx_i   = Real(0.5) * (zeta(i  ,j,0,krhs)+h(i  ,j,0)) * f_omn<Cached>(i  ,j,coeff) * (vbar(i  ,j,0,krhs)+vbar(i  ,j+1,0,krhs));
+            Real UFx_im1 = Real(0.5) * (zeta(i-1,j,0,krhs)+h(i-1,j,0)) * f_omn<Cached>(i-1,j,coeff) * (vbar(i-1,j,0,krhs)+vbar(i-1,j+1,0,krhs));
             rhs += Real(0.5)*(UFx_i + UFx_im1);
         }
 
@@ -505,13 +526,14 @@ struct MomentumStep : ScratchFields
         return rhs + (cff1+cff2);
     }
 
-    template <class T1, class T2>
+    template <bool Cached = false, class T1, class T2>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    Real rhs_v_more (int i, int j, Real rhs, T1 cor, T2 curv) const noexcept
+    Real rhs_v_more (int i, int j, Real rhs, T1 cor, T2 curv,
+                     Array4<Real const> const& coeff = {}) const noexcept
     {
         if (cor.value) {
-            Real VFe_j   = Real(0.5) * (zeta(i,j  ,0,krhs)+h(i,j  ,0)) * (fcor(i,j  ,0)*omn(i,j  ,0)) * (ubar(i,j  ,0,krhs)+ubar(i+1,j  ,0,krhs));
-            Real VFe_jm1 = Real(0.5) * (zeta(i,j-1,0,krhs)+h(i,j-1,0)) * (fcor(i,j-1,0)*omn(i,j-1,0)) * (ubar(i,j-1,0,krhs)+ubar(i+1,j-1,0,krhs));
+            Real VFe_j   = Real(0.5) * (zeta(i,j  ,0,krhs)+h(i,j  ,0)) * f_omn<Cached>(i,j  ,coeff) * (ubar(i,j  ,0,krhs)+ubar(i+1,j  ,0,krhs));
+            Real VFe_jm1 = Real(0.5) * (zeta(i,j-1,0,krhs)+h(i,j-1,0)) * f_omn<Cached>(i,j-1,coeff) * (ubar(i,j-1,0,krhs)+ubar(i+1,j-1,0,krhs));
             rhs -= Real(0.5)*(VFe_j + VFe_jm1);
         }
 
@@ -706,8 +728,9 @@ REMORA::advance_2d (int lev,
     // Include indx1 updates for diagnostic purposes?
     //indx1-=1;
     ptsk-=1;
-    // Per-level scratch (see MakeNewLevel), every cell read below is written first in
-    // this call, so nothing carries over between fast steps.
+    // Each call overwrites the transport arrays. The split passes use the
+    // global scratch as workspace. Tiled passes use shared memory for that
+    // work and reserve the global scratch for the fixed products below.
     MultiFab& mf_DUon = *vec_DUon[lev];
     MultiFab& mf_DVom = *vec_DVom[lev];
 
@@ -1103,6 +1126,32 @@ REMORA::advance_2d (int lev,
             const int blocks_y = (bxD.length(1) + ny - 2) / (ny - 2);
             const Dim3 lo = amrex::lbound(bxD);
             const Dim3 hi = amrex::ubound(bxD);
+            // Both stages use these same coefficient fields for every pair
+            // after the first. advance_2d_onestep always calls the predictor
+            // first. Box layout, advection, forcing options and GPU launch
+            // mode are fixed until this level returns to the 3D equations.
+            // No temporary fields in the tiled path use global scratch.
+            static_assert(int(n_coeff) <= int(n_scratch_comps));
+            const auto coeff = mf.const_array(mfi);
+            if (my_iif == 1 && predictor_2d_step) {
+                const auto out = mf.array(mfi);
+                const auto mr = fs.metr, mp = fs.metp;
+                const auto vr = fs.visc2_r, vp = fs.visc2_p, f = ms.fcor;
+                ParallelFor(rbx, [=] AMREX_GPU_DEVICE (int i, int j, int)
+                {
+                    const Real on = mr(i,j,0,MetricR::on_r);
+                    const Real om = mr(i,j,0,MetricR::om_r);
+                    out(i,j,0,viscosity_x_r) = on*on*vr(i,j,0);
+                    out(i,j,0,viscosity_y_r) = om*om*vr(i,j,0);
+                    out(i,j,0,coriolis_area) = f(i,j,0)*mr(i,j,0,MetricR::omn);
+                    if (i >= lo.x && j >= lo.y) {
+                        const Real omp = mp(i,j,0,MetricP::om_p);
+                        const Real onp = mp(i,j,0,MetricP::on_p);
+                        out(i,j,0,viscosity_y_p) = omp*omp*vp(i,j,0);
+                        out(i,j,0,viscosity_x_p) = onp*onp*vp(i,j,0);
+                    }
+                });
+            }
             AnyCTO(TypeList<CompileTimeOptions<leapfrog,adams_moulton>>{}, {scheme},
             [&] (auto const& f) { amrex::launch<threads>(blocks_x * blocks_y, Gpu::gpuStream(), f); },
             [=] AMREX_GPU_DEVICE (auto sch) noexcept
@@ -1127,12 +1176,12 @@ REMORA::advance_2d (int lev,
                     s.zeta_step<true>(i, j, sch, on, save);
                     if (j >= lo.y && j <= hi.y) { s.adv_u_rho(i, j, on); }
                     if (i >= lo.x && i <= hi.x) { s.adv_v_rho(i, j, on); }
-                    s.visc_rho(i, j);
+                    s.visc_rho<true>(i, j, coeff);
                     s.curv_rho(i, j);
                     if (i >= lo.x && j >= lo.y) {
                         s.adv_u_psi(i, j, on);
                         s.adv_v_psi(i, j, on);
-                        s.visc_psi(i, j);
+                        s.visc_psi<true>(i, j, coeff);
                     }
                 }
                 __syncthreads();
@@ -1143,12 +1192,12 @@ REMORA::advance_2d (int lev,
                     constexpr std::integral_constant<int,decltype(sch)::value == adams_moulton> am3{};
                     constexpr std::integral_constant<int,decltype(sch)::value == leapfrog> is_pred{};
                     if (i <= hi.x+1 && j <= hi.y) {
-                        Real rhs = m.rhs_u_more(i, j, m.rhs_u_pgadv(i, j), on, on);
+                        Real rhs = m.rhs_u_more<true>(i, j, m.rhs_u_pgadv(i, j), on, on, coeff);
                         rhs += m.rufrc(i,j,0);
                         m.step_u<true>(i, j, rhs, am3, is_pred);
                     }
                     if (i <= hi.x && j <= hi.y+1) {
-                        Real rhs = m.rhs_v_more(i, j, m.rhs_v_pgadv(i, j), on, on);
+                        Real rhs = m.rhs_v_more<true>(i, j, m.rhs_v_pgadv(i, j), on, on, coeff);
                         rhs += m.rvfrc(i,j,0);
                         m.step_v<true>(i, j, rhs, am3, is_pred);
                     }
