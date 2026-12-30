@@ -31,6 +31,113 @@ struct EdgeEnds
     }
 };
 
+// Evaluate the same boundary stencil for either orientation. Supply the
+// two water columns in increasing coordinate order, even on the high side.
+template <int Inward>
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+Real flather_value (Real velocity, Real level, Real gravity, Real ha, Real za,
+                    Real hb, Real zb, Real mask) noexcept
+{
+    const Real inverse = one / (Real(0.5) * (ha + za + hb + zb));
+    const Real speed = std::sqrt(gravity * inverse);
+    const Real delta = Real(0.5) * (za + zb) - level;
+    if constexpr (Inward == 1) { return (velocity - speed * delta) * mask; }
+    else { return (velocity + speed * delta) * mask; }
+}
+
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+Real chapman_value (Real previous, Real interior, Real dt, Real gravity, Real ma, Real mb,
+                    Real ha, Real za, Real hb, Real zb, Real mask) noexcept
+{
+    const Real metric = dt * Real(0.5) * (ma + mb);
+    const Real speed = std::sqrt(gravity * Real(0.5) * (ha + za + hb + zb));
+    const Real c = metric * speed;
+    const Real inverse = one / (one + c);
+    return inverse * (previous + c * interior) * mask;
+}
+
+#ifdef AMREX_USE_CUDA
+// One thread per field and transverse index. All three fields read the
+// previous zeta, and only Chapman reads its own newly advanced interior.
+// The completed wall strips supply the other operand at each corner.
+struct OpenBoundary
+{
+    struct Field {
+        Array4<Real> a;
+        Array4<Real const> mask;
+    };
+    Field normal, tangent, surface;
+    Array4<Real const> depth, metric;
+    Array4<Real const> low_velocity, high_velocity, low_level, high_level;
+    int previous, next;
+    Real dt, gravity;
+
+    template <int Dir, int Inward, bool Normal, bool Tangent>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    void fill (int face, int t, EdgeEnds ends) const noexcept
+    {
+        if constexpr (Tangent) { ++ends.first; }
+        if (t < ends.first || t > ends.last) { return; }
+        constexpr int di = Dir == 0 ? Inward : 0;
+        constexpr int dj = Dir == 1 ? Inward : 0;
+        // The low normal face is nodal. At the high end all three
+        // boundary indices coincide.
+        const int p = face - int(!Normal && Inward == 1);
+        const int i = Dir == 0 ? p : t;
+        const int j = Dir == 0 ? t : p;
+        auto const& f = Normal ? normal : (Tangent ? tangent : surface);
+        const auto& a = f.a;
+        const auto& z = surface.a;
+        const Real mask = f.mask(i,j,0);
+        if constexpr (Normal) {
+            const int ia = i - int(Dir == 0), ja = j - int(Dir == 1);
+            const auto& velocity = Inward == 1 ? low_velocity : high_velocity;
+            const auto& level = Inward == 1 ? low_level : high_level;
+            const int iz = Inward == 1 ? ia : i, jz = Inward == 1 ? ja : j;
+            a(i,j,0,next) = flather_value<Inward>(velocity(i,j,0), level(iz,jz,0), gravity,
+                depth(ia,ja,0), z(ia,ja,0,previous), depth(i,j,0), z(i,j,0,previous), mask);
+        } else {
+            const int ib = i + di, jb = j + dj;
+            const int ia = ib - int(Tangent && Dir == 1), ja = jb - int(Tangent && Dir == 0);
+            a(i,j,0,next) = chapman_value(a(i,j,0,previous), a(ib,jb,0,next), dt, gravity,
+                metric(ia,ja,0), metric(ib,jb,0), depth(ia,ja,0), z(ia,ja,0,previous),
+                depth(ib,jb,0), z(ib,jb,0,previous), mask);
+        }
+        ends.finish<Dir,Inward>(a, next, i,j,0);
+        for (int x = i-di, y = j-dj; a.contains(x,y,0); x -= di, y -= dj) {
+            a(x,y,0,next) = a(i,j,0,next);
+        }
+    }
+
+    template <int Dir, int Inward>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    void apply (int face, int p, int stride, EdgeEnds ends) const noexcept
+    {
+        if (p < stride) {
+            fill<Dir,Inward,true,false>(face, ends.first+p, ends);
+        } else if (p < 2*stride) {
+            fill<Dir,Inward,false,true>(face, ends.first+p-stride, ends);
+        } else {
+            fill<Dir,Inward,false,false>(face, ends.first+p-2*stride, ends);
+        }
+    }
+
+    template <int Dir>
+    void launch (Box const& domain) const
+    {
+        const int low = domain.smallEnd(Dir), high = domain.bigEnd(Dir)+1;
+        const EdgeEnds ends{domain.smallEnd(1-Dir), domain.bigEnd(1-Dir)};
+        const int stride = 32*((domain.length(1-Dir)+31)/32);
+        const auto edge = *this;
+        ParallelFor<32>(6*stride, [=] AMREX_GPU_DEVICE (int p)
+        {
+            if (p < 3*stride) { edge.apply<Dir,1>(low, p, stride, ends); }
+            else { edge.apply<Dir,-1>(high, p-3*stride, stride, ends); }
+        });
+    }
+};
+#endif
+
 // Opposite strips of a sufficiently wide domain have independent stencils.
 // Keep x before y, corners last and the original order for thin domains.
 template <class Low, class High>
@@ -61,6 +168,42 @@ void fill_opposing_edges (int dir, int merged_type, const Box& low, const Box& h
     }
 }
 }
+
+#ifdef AMREX_USE_CUDA
+// Called only after fill_barotropic_walls accepted all fields, staggering
+// and boundary conditions on the same complete, nonperiodic level-0 box.
+bool REMORA::fill_barotropic_open_edges (int knew, int know, Real dt2d)
+{
+    const auto& domain = geom[0].Domain();
+    if (domain.length(0) < 7 || domain.length(1) < 7) { return false; }
+
+    const int d = domain_bcs_type[zeta_bc()].lo(0) == REMORABCType::chapman ? 0 : 1;
+    const auto dir = d == 0 ? Direction::x : Direction::y;
+    const Orientation low(dir,Orientation::low), high(dir,Orientation::high);
+    // Retain file interpolation and tidal additions, including the update
+    // of the tangent series even though Chapman does not read its values.
+    auto& series = boundary_series[0];
+    for (int field : {bdy_ubar(), bdy_vbar(), bdy_zeta()}) {
+        series[field]->update_interpolated_to_time(model_time(t_old[0]));
+    }
+    const auto& normal = *series[d == 0 ? bdy_ubar() : bdy_vbar()];
+    const auto& level = *series[bdy_zeta()];
+    for (MFIter mfi(*vec_zeta[0],false); mfi.isValid(); ++mfi) {
+        const OpenBoundary::Field u{vec_ubar[0]->array(mfi), vec_msku[0]->const_array(mfi)};
+        const OpenBoundary::Field v{vec_vbar[0]->array(mfi), vec_mskv[0]->const_array(mfi)};
+        const OpenBoundary edge{
+            d == 0 ? u : v, d == 0 ? v : u,
+            {vec_zeta[0]->array(mfi), vec_mskr[0]->const_array(mfi)},
+            vec_h[0]->const_array(mfi), (d == 0 ? vec_pm : vec_pn)[0]->const_array(mfi),
+            normal.dat_interp(low).const_array(), normal.dat_interp(high).const_array(),
+            level.dat_interp(low).const_array(), level.dat_interp(high).const_array(),
+            know, knew, dt2d, solverChoice.g};
+        if (d == 0) { edge.launch<0>(domain); }
+        else { edge.launch<1>(domain); }
+    }
+    return true;
+}
+#endif
 
 /*
  * @param[in   ] lev           level to operate on
@@ -296,21 +439,15 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         dest_arr(i,j,k,icomp+icomp_to_fill) = val * mask_arr(i,j,0);
                     } else if (type == REMORABCType::flather) {
                         Real bry_val_zeta = bdatxlo_zeta(ubound(xlo).x-1,j,k,0);
-                        Real cff = one / (Real(0.5) * (h_arr(dom_lo.x-1,j,0) + zeta_arr(dom_lo.x-1,j,0,icomp_calc)
-                                                     + h_arr(dom_lo.x,j,0) + zeta_arr(dom_lo.x,j,0,icomp_calc)));
-                        Real Cx = std::sqrt(l_g * cff);
-                        dest_arr(i,j,k,icomp+icomp_to_fill) = (bry_val
-                                - Cx * (Real(0.5) * (zeta_arr(dom_lo.x-1,j,0,icomp_calc) + zeta_arr(dom_lo.x,j,0,icomp_calc))
-                                    - bry_val_zeta)) * mask_arr(i,j,0);
+                        dest_arr(i,j,k,icomp+icomp_to_fill) = flather_value<1>(bry_val, bry_val_zeta, l_g,
+                            h_arr(dom_lo.x-1,j,0), zeta_arr(dom_lo.x-1,j,0,icomp_calc),
+                            h_arr(dom_lo.x,j,0), zeta_arr(dom_lo.x,j,0,icomp_calc), mask_arr(i,j,0));
                     } else if (type == REMORABCType::chapman) {
-                        Real cff = dt_calc * Real(0.5) * (pm(dom_lo.x,j-mf_index_type[1],0) + pm(dom_lo.x,j,0));
-                        Real cff1 = std::sqrt(l_g * Real(0.5) * (h_arr(dom_lo.x,j-mf_index_type[1],0)
-                                    + zeta_arr(dom_lo.x,j-mf_index_type[1],0,icomp_calc) + h_arr(dom_lo.x,j,0)
-                                    + zeta_arr(dom_lo.x,j,0,icomp_calc)));
-                        Real Cx = cff * cff1;
-                        Real cff2 = one / (one + Cx);
-                        dest_arr(i,j,k,icomp+icomp_to_fill) = cff2 * (dest_arr(dom_lo.x-1,j,k,icomp_calc)
-                                + Cx * dest_arr(dom_lo.x,j,k,icomp+icomp_to_fill)) * mask_arr(i,j,0);
+                        dest_arr(i,j,k,icomp+icomp_to_fill) = chapman_value(
+                            dest_arr(dom_lo.x-1,j,k,icomp_calc), dest_arr(dom_lo.x,j,k,icomp+icomp_to_fill),
+                            dt_calc, l_g, pm(dom_lo.x,j-mf_index_type[1],0), pm(dom_lo.x,j,0),
+                            h_arr(dom_lo.x,j-mf_index_type[1],0), zeta_arr(dom_lo.x,j-mf_index_type[1],0,icomp_calc),
+                            h_arr(dom_lo.x,j,0), zeta_arr(dom_lo.x,j,0,icomp_calc), mask_arr(i,j,0));
                     } else if (type == REMORABCType::orlanski_rad_nudge) {
                         Real grad_lo_im1   = (calc_arr(dom_lo.x+mf_index_type[0]-1,j  ,k,icomp+icomp_to_fill_calc) - calc_arr(dom_lo.x-1+mf_index_type[0],j-1,k,icomp+icomp_to_fill_calc));
                         Real grad_lo       = (calc_arr(dom_lo.x+mf_index_type[0]  ,j  ,k,icomp+icomp_to_fill_calc) - calc_arr(dom_lo.x  +mf_index_type[0],j-1,k,icomp+icomp_to_fill_calc));
@@ -359,21 +496,15 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         dest_arr(i,j,k,icomp+icomp_to_fill) = val * mask_arr(i,j,0);
                     } else if (type == REMORABCType::flather) {
                         Real bry_val_zeta = bdatxhi_zeta(lbound(xhi).x,j,k,0);
-                        Real cff = one / (Real(0.5) * (h_arr(dom_hi.x-1,j,0) + zeta_arr(dom_hi.x-1,j,0,icomp_calc)
-                                                     + h_arr(dom_hi.x,j,0) + zeta_arr(dom_hi.x,j,0,icomp_calc)));
-                        Real Cx = std::sqrt(l_g * cff);
-                        dest_arr(i,j,k,icomp+icomp_to_fill) = (bry_val
-                                + Cx * (Real(0.5) * (zeta_arr(dom_hi.x-1,j,0,icomp_calc) + zeta_arr(dom_hi.x,j,0,icomp_calc))
-                                    - bry_val_zeta)) * mask_arr(i,j,0);
+                        dest_arr(i,j,k,icomp+icomp_to_fill) = flather_value<-1>(bry_val, bry_val_zeta, l_g,
+                            h_arr(dom_hi.x-1,j,0), zeta_arr(dom_hi.x-1,j,0,icomp_calc),
+                            h_arr(dom_hi.x,j,0), zeta_arr(dom_hi.x,j,0,icomp_calc), mask_arr(i,j,0));
                     } else if (type == REMORABCType::chapman) {
-                        Real cff = dt_calc * Real(0.5) * (pm(dom_hi.x,j-mf_index_type[1],0) + pm(dom_hi.x,j,0));
-                        Real cff1 = std::sqrt(l_g * Real(0.5) * (h_arr(dom_hi.x,j-mf_index_type[1],0)
-                                    + zeta_arr(dom_hi.x,j-mf_index_type[1],0,icomp_calc) + h_arr(dom_hi.x,j,0)
-                                    + zeta_arr(dom_hi.x,j,0,icomp_calc)));
-                        Real Cx = cff * cff1;
-                        Real cff2 = one / (one + Cx);
-                        dest_arr(i,j,k,icomp+icomp_to_fill) = cff2 * (dest_arr(dom_hi.x+1,j,k,icomp_calc)
-                                + Cx * dest_arr(dom_hi.x,j,k,icomp+icomp_to_fill)) * mask_arr(i,j,0);
+                        dest_arr(i,j,k,icomp+icomp_to_fill) = chapman_value(
+                            dest_arr(dom_hi.x+1,j,k,icomp_calc), dest_arr(dom_hi.x,j,k,icomp+icomp_to_fill),
+                            dt_calc, l_g, pm(dom_hi.x,j-mf_index_type[1],0), pm(dom_hi.x,j,0),
+                            h_arr(dom_hi.x,j-mf_index_type[1],0), zeta_arr(dom_hi.x,j-mf_index_type[1],0,icomp_calc),
+                            h_arr(dom_hi.x,j,0), zeta_arr(dom_hi.x,j,0,icomp_calc), mask_arr(i,j,0));
                     } else if (type == REMORABCType::orlanski_rad_nudge) {
                         Real grad_hi      = (calc_arr(dom_hi.x-mf_index_type[0]  ,j  ,k,icomp+icomp_to_fill_calc) - calc_arr(dom_hi.x-mf_index_type[0]  ,j-1,k,icomp+icomp_to_fill_calc));
                         Real grad_hi_ip1  = (calc_arr(dom_hi.x-mf_index_type[0]+1,j  ,k,icomp+icomp_to_fill_calc) - calc_arr(dom_hi.x-mf_index_type[0]+1,j-1,k,icomp+icomp_to_fill_calc));
@@ -427,21 +558,15 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         dest_arr(i,j,k,icomp+icomp_to_fill) = val * mask_arr(i,j,0);
                     } else if (type == REMORABCType::flather) {
                         Real bry_val_zeta = bdatylo_zeta(i,ubound(ylo).y-1,k,0);
-                        Real cff = one / (Real(0.5) * (h_arr(i,dom_lo.y-1,0) + zeta_arr(i,dom_lo.y-1,0,icomp_calc)
-                                                     + h_arr(i,dom_lo.y,0) + zeta_arr(i,dom_lo.y,0,icomp_calc)));
-                        Real Ce = std::sqrt(l_g * cff);
-                        dest_arr(i,j,k,icomp+icomp_to_fill) = (bry_val
-                                - Ce * (Real(0.5) * (zeta_arr(i,dom_lo.y-1,0,icomp_calc) + zeta_arr(i,dom_lo.y,0,icomp_calc))
-                                    - bry_val_zeta)) * mask_arr(i,j,0);
+                        dest_arr(i,j,k,icomp+icomp_to_fill) = flather_value<1>(bry_val, bry_val_zeta, l_g,
+                            h_arr(i,dom_lo.y-1,0), zeta_arr(i,dom_lo.y-1,0,icomp_calc),
+                            h_arr(i,dom_lo.y,0), zeta_arr(i,dom_lo.y,0,icomp_calc), mask_arr(i,j,0));
                     } else if (type == REMORABCType::chapman) {
-                        Real cff = dt_calc * Real(0.5) * (pn(i-mf_index_type[0],dom_lo.y,0) + pn(i,dom_lo.y,0));
-                        Real cff1 = std::sqrt(l_g * Real(0.5) * (h_arr(i-mf_index_type[0],dom_lo.y,0) +
-                                    zeta_arr(i-mf_index_type[0],dom_lo.y,0,icomp_calc) + h_arr(i,dom_lo.y,0)
-                                    + zeta_arr(i,dom_lo.y,0,icomp_calc)));
-                        Real Ce = cff * cff1;
-                        Real cff2 = one / (one + Ce);
-                        dest_arr(i,j,k,icomp+icomp_to_fill) = cff2 * (dest_arr(i,dom_lo.y-1,k,icomp_calc)
-                                + Ce * dest_arr(i,dom_lo.y,k,icomp+icomp_to_fill)) * mask_arr(i,j,0);
+                        dest_arr(i,j,k,icomp+icomp_to_fill) = chapman_value(
+                            dest_arr(i,dom_lo.y-1,k,icomp_calc), dest_arr(i,dom_lo.y,k,icomp+icomp_to_fill),
+                            dt_calc, l_g, pn(i-mf_index_type[0],dom_lo.y,0), pn(i,dom_lo.y,0),
+                            h_arr(i-mf_index_type[0],dom_lo.y,0), zeta_arr(i-mf_index_type[0],dom_lo.y,0,icomp_calc),
+                            h_arr(i,dom_lo.y,0), zeta_arr(i,dom_lo.y,0,icomp_calc), mask_arr(i,j,0));
                     } else if (type == REMORABCType::orlanski_rad_nudge) {
                         Real grad_lo       = (calc_arr(i  ,dom_lo.y+mf_index_type[1],  k,icomp+icomp_to_fill_calc) - calc_arr(i-1,dom_lo.y+mf_index_type[1]  ,k,icomp+icomp_to_fill_calc));
                         Real grad_lo_jm1   = (calc_arr(i  ,dom_lo.y+mf_index_type[1]-1,k,icomp+icomp_to_fill_calc) - calc_arr(i-1,dom_lo.y+mf_index_type[1]-1,k,icomp+icomp_to_fill_calc));
@@ -491,21 +616,15 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         dest_arr(i,j,k,icomp+icomp_to_fill) = val * mask_arr(i,j,0);
                     } else if (type == REMORABCType::flather) {
                         Real bry_val_zeta = bdatyhi_zeta(i,lbound(yhi).y,k,0);
-                        Real cff = one / (Real(0.5) * (h_arr(i,dom_hi.y-1,0) + zeta_arr(i,dom_hi.y-1,0,icomp_calc)
-                                                     + h_arr(i,dom_hi.y,0) + zeta_arr(i,dom_hi.y,0,icomp_calc)));
-                        Real Ce = std::sqrt(l_g * cff);
-                        dest_arr(i,j,k,icomp+icomp_to_fill) = (bry_val
-                                + Ce * (Real(0.5) * (zeta_arr(i,dom_hi.y-1,0,icomp_calc) + zeta_arr(i,dom_hi.y,0,icomp_calc))
-                                    - bry_val_zeta)) * mask_arr(i,j,0);
+                        dest_arr(i,j,k,icomp+icomp_to_fill) = flather_value<-1>(bry_val, bry_val_zeta, l_g,
+                            h_arr(i,dom_hi.y-1,0), zeta_arr(i,dom_hi.y-1,0,icomp_calc),
+                            h_arr(i,dom_hi.y,0), zeta_arr(i,dom_hi.y,0,icomp_calc), mask_arr(i,j,0));
                     } else if (type == REMORABCType::chapman) {
-                        Real cff = dt_calc * Real(0.5) * (pn(i-mf_index_type[0],dom_hi.y,0) + pn(i,dom_hi.y,0));
-                        Real cff1 = std::sqrt(l_g * Real(0.5) * (h_arr(i-mf_index_type[0],dom_hi.y,0)
-                                                          + zeta_arr(i-mf_index_type[0],dom_hi.y,0,icomp_calc) +
-                                                            h_arr(i,dom_hi.y,0) + zeta_arr(i,dom_hi.y,0,icomp_calc)));
-                        Real Ce = cff * cff1;
-                        Real cff2 = one / (one + Ce);
-                        dest_arr(i,j,k,icomp+icomp_to_fill) = cff2 * (dest_arr(i,dom_hi.y+1,k,icomp_calc)
-                                + Ce * dest_arr(i,dom_hi.y,k,icomp+icomp_to_fill)) * mask_arr(i,j,0);
+                        dest_arr(i,j,k,icomp+icomp_to_fill) = chapman_value(
+                            dest_arr(i,dom_hi.y+1,k,icomp_calc), dest_arr(i,dom_hi.y,k,icomp+icomp_to_fill),
+                            dt_calc, l_g, pn(i-mf_index_type[0],dom_hi.y,0), pn(i,dom_hi.y,0),
+                            h_arr(i-mf_index_type[0],dom_hi.y,0), zeta_arr(i-mf_index_type[0],dom_hi.y,0,icomp_calc),
+                            h_arr(i,dom_hi.y,0), zeta_arr(i,dom_hi.y,0,icomp_calc), mask_arr(i,j,0));
                     } else if (type == REMORABCType::orlanski_rad_nudge) {
                         Real grad_hi      = calc_arr(i  ,dom_hi.y-mf_index_type[1]  ,k,icomp+icomp_to_fill_calc) - calc_arr(i-1,dom_hi.y-mf_index_type[1]  ,k,icomp+icomp_to_fill_calc);
                         Real grad_hi_jp1  = calc_arr(i  ,dom_hi.y-mf_index_type[1]+1,k,icomp+icomp_to_fill_calc) - calc_arr(i-1,dom_hi.y-mf_index_type[1]+1,k,icomp+icomp_to_fill_calc);

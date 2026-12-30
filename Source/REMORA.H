@@ -1820,6 +1820,11 @@ public:
     void keep_old_values (int lev, amrex::MultiFab& dst, const amrex::MultiFab& old,
                           bool ghosts) const;
 
+#if defined(AMREX_USE_CUDA) && defined(REMORA_USE_NETCDF)
+    /** Apply the open pair after a successful batched level-0 wall fill. */
+    bool fill_barotropic_open_edges (int knew, int know, amrex::Real dt2d);
+#endif
+
     /** \brief Fill boundary data from netcdf file */
     void fill_from_bdyfiles (int lev,
                              amrex::MultiFab& mf_to_fill,

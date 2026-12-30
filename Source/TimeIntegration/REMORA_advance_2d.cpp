@@ -1696,12 +1696,14 @@ REMORA::advance_2d (int lev,
                 && solverChoice.boundary_from_netcdf && know != knew
                 && physbcs[lev]->fill_barotropic_walls(*vec_ubar[lev], *vec_vbar[lev],
                     *vec_zeta[lev], *vec_msku[lev], *vec_mskv[lev], *vec_mskr[lev], knew)) {
-                fill_from_bdyfiles(lev, *vec_ubar[lev], *vec_msku[lev], t_old[lev],
-                                   ubar_bc(), bdy_ubar(), knew, know, ubar_know, dt2d);
-                fill_from_bdyfiles(lev, *vec_vbar[lev], *vec_mskv[lev], t_old[lev],
-                                   vbar_bc(), bdy_vbar(), knew, know, vbar_know, dt2d);
-                fill_from_bdyfiles(lev, *vec_zeta[lev], *vec_mskr[lev], t_old[lev],
-                                   zeta_bc(), bdy_zeta(), knew, know, zeta_know, dt2d);
+                if (!fill_barotropic_open_edges(knew, know, dt2d)) {
+                    fill_from_bdyfiles(lev, *vec_ubar[lev], *vec_msku[lev], t_old[lev],
+                                       ubar_bc(), bdy_ubar(), knew, know, ubar_know, dt2d);
+                    fill_from_bdyfiles(lev, *vec_vbar[lev], *vec_mskv[lev], t_old[lev],
+                                       vbar_bc(), bdy_vbar(), knew, know, vbar_know, dt2d);
+                    fill_from_bdyfiles(lev, *vec_zeta[lev], *vec_mskr[lev], t_old[lev],
+                                       zeta_bc(), bdy_zeta(), knew, know, zeta_know, dt2d);
+                }
             } else
 #endif
             {
