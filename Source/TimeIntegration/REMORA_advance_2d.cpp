@@ -326,6 +326,36 @@ enum FluxComp : int { aUFx, aUFe, aVFx, aVFe, hUFx, hUFe, hVFx, hVFe, cUFx, cVFe
 /** Time-stepping scheme of a fast step */
 enum Scheme : int { first_step, leapfrog, adams_moulton };
 
+enum Couple : int { couple_none, couple_first, couple_second, couple_ab3 };
+
+// The first predictor subtracts the 2D momentum RHS from the vertically
+// integrated forcing, then uses the same time weights and history slots as
+// the separate coupling pass. Each face owns its force and both slots.
+AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+Real combine_forcing (int i, int j, Real rhs, int couple, Array4<Real> const& force,
+                      Array4<Real> const& history) noexcept
+{
+    if (couple == couple_none) { return rhs + force(i,j,0); }
+    const Real residual = force(i,j,0) - rhs;
+    force(i,j,0) = residual;
+    if (couple == couple_first) {
+        rhs += residual;
+    } else {
+        const Real prev = history(i,j,0,0);
+        if (couple == couple_second) {
+            rhs = rhs + Real(1.5)*residual - Real(0.5)*prev;
+        } else {
+            const Real a = Real(23.0)/Real(12.0);
+            const Real b = Real(16.0)/Real(12.0);
+            const Real c = Real(5.0)/Real(12.0);
+            rhs = rhs + a*residual - b*prev + c*history(i,j,0,1);
+        }
+        history(i,j,0,1) = prev;
+    }
+    history(i,j,0,0) = residual;
+    return rhs;
+}
+
 /** The fields of the barotropic scratch MultiFab, by name */
 struct ScratchFields
 {
@@ -704,9 +734,9 @@ struct MomentumStep : ScratchFields
     // forcing added, and Dstp = zeta(kstp) + h. If predictor step, load right-side-term
     // into shared arrays for the subsequent corrector step.
     //
-    template <bool Tiled = false, class T1, class T2>
+    template <bool Tiled = false, class T1>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    void step_u (int i, int j, Real rhs, T1 am3, T2 is_pred,
+    void step_u (int i, int j, Real rhs, T1 am3, bool is_pred,
                  Real tile_mask = one) const noexcept
     {
         const Real mask = Tiled ? tile_mask : msku(i,j,0);
@@ -727,14 +757,14 @@ struct MomentumStep : ScratchFields
             ubar(i,j,0,knew)=(ubar(i,j,0,kstp)*Dstp_sum+
                               cff*mcff1*rhs)*Dnew_avg * mask;
         }
-        if (is_pred.value) {
+        if (is_pred) {
             rubar(i,j,0,krhs)=rhs;
         }
     }
 
-    template <bool Tiled = false, class T1, class T2>
+    template <bool Tiled = false, class T1>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    void step_v (int i, int j, Real rhs, T1 am3, T2 is_pred,
+    void step_v (int i, int j, Real rhs, T1 am3, bool is_pred,
                  Real tile_mask = one) const noexcept
     {
         const Real mask = Tiled ? tile_mask : mskv(i,j,0);
@@ -754,7 +784,7 @@ struct MomentumStep : ScratchFields
             vbar(i,j,0,knew)=(vbar(i,j,0,kstp)*Dstp_sum+
                               cff*mcff1*rhs)*Dnew_avg * mask;
         }
-        if (is_pred.value) {
+        if (is_pred) {
             rvbar(i,j,0,krhs)=rhs;
         }
     }
@@ -860,7 +890,6 @@ REMORA::advance_2d (int lev,
 {
     BL_PROFILE("REMORA::advance_2d()");
     int iic = istep[lev];
-    const int nstp  = 0;
     int ntfirst = 0;
 
     int knew = 3;
@@ -1116,7 +1145,6 @@ REMORA::advance_2d (int lev,
 
     //  Coupling from 3D to 2D on the first predictor step: the first 3D step, the second,
     //  or AB3 after that. Every other fast step just adds the 3D forcing.
-    enum Couple : int { couple_none, couple_first, couple_second, couple_ab3 };
     int couple = couple_none;
     if (first_2d_step && predictor_2d_step) {
         couple = (iic==ntfirst) ? couple_first
@@ -1301,14 +1329,13 @@ REMORA::advance_2d (int lev,
         const Box rbx = grow(bxD,IntVect(1,1,0));
         const Box pbx = growHi(growHi(bxD,0,1),1,1);
 #ifdef AMREX_USE_CUDA
-        // In a predictor or corrector without intervening coupling or nudging,
-        // the only dependency between these two stencils is the scratch and
+        // Without nudging, the first predictor can couple each face on its
+        // owning thread. The two stencils communicate through the scratch and
         // flux data. Recompute their one-cell overlap in each block, keeping
         // the 15 temporary planes in shared memory. Each output, including the
         // ghost ring of zeta, has one owner. Neither stencil reads knew.
         if (Gpu::inLaunchRegion() && std::is_same_v<Real,double> && direct
-            && couple == couple_none && !nudge
-            && scheme != first_step && use_cor && use_curv && upstream3
+            && !nudge && use_cor && use_curv && upstream3
             && knew != kstp && knew != krhs && tbxp1D == rbx) {
             constexpr int nx = 32;
             constexpr int ny = 8;
@@ -1318,13 +1345,13 @@ REMORA::advance_2d (int lev,
             const Dim3 lo = amrex::lbound(bxD);
             const Dim3 hi = amrex::ubound(bxD);
             // Both stages use these same coefficient fields for every pair
-            // after the first. advance_2d_onestep always calls the predictor
+            // including the first. advance_2d_onestep always calls the predictor
             // first. Box layout, advection, forcing options and GPU launch
             // mode are fixed until this level returns to the 3D equations.
             // No temporary fields in the tiled path use global scratch.
             static_assert(int(n_coeff) <= int(n_scratch_comps));
             const auto coeff = mf.const_array(mfi);
-            if (my_iif == 1 && predictor_2d_step) {
+            if (first_2d_step && predictor_2d_step) {
                 const auto out = mf.array(mfi);
                 const auto mr = fs.metr, mp = fs.metp;
                 const auto vr = fs.visc2_r, vp = fs.visc2_p, f = ms.fcor;
@@ -1348,7 +1375,7 @@ REMORA::advance_2d (int lev,
                     }
                 });
             }
-            AnyCTO(TypeList<CompileTimeOptions<leapfrog,adams_moulton>>{}, {scheme},
+            AnyCTO(TypeList<CompileTimeOptions<first_step,leapfrog,adams_moulton>>{}, {scheme},
             [&] (auto const& f) { amrex::launch<threads>(blocks_x * blocks_y, Gpu::gpuStream(), f); },
             [=] AMREX_GPU_DEVICE (auto sch) noexcept
             {
@@ -1390,16 +1417,25 @@ REMORA::advance_2d (int lev,
                     m.scr = s.scr;
                     m.flx = s.flx;
                     constexpr std::integral_constant<int,decltype(sch)::value == adams_moulton> am3{};
-                    constexpr std::integral_constant<int,decltype(sch)::value == leapfrog> is_pred{};
+                    const bool is_pred = decltype(sch)::value == first_step
+                                       ? predictor_2d_step : decltype(sch)::value == leapfrog;
                     if (i <= hi.x+1 && j <= hi.y) {
                         Real rhs = m.rhs_u_more<true>(i, j, m.rhs_u_pgadv(i, j), on, on, coeff);
-                        rhs += m.rufrc(i,j,0);
+                        if (decltype(sch)::value == first_step) {
+                            rhs = combine_forcing(i,j,rhs,couple,rufrc,ru2d);
+                        } else {
+                            rhs += m.rufrc(i,j,0);
+                        }
                         m.step_u<true>(i, j, rhs, am3, is_pred,
                             TileMasks::get<TileMasks::u>(masks, m.msku, i, j));
                     }
                     if (i <= hi.x && j <= hi.y+1) {
                         Real rhs = m.rhs_v_more<true>(i, j, m.rhs_v_pgadv(i, j), on, on, coeff);
-                        rhs += m.rvfrc(i,j,0);
+                        if (decltype(sch)::value == first_step) {
+                            rhs = combine_forcing(i,j,rhs,couple,rvfrc,rv2d);
+                        } else {
+                            rhs += m.rvfrc(i,j,0);
+                        }
                         m.step_v<true>(i, j, rhs, am3, is_pred,
                             TileMasks::get<TileMasks::v>(masks, m.mskv, i, j));
                     }
@@ -1574,60 +1610,15 @@ REMORA::advance_2d (int lev,
         // Coupling from 3d to 2d on the first predictor step
         //
         if (couple != couple_none) {
-            const Real ccff1 = Real(23.0)/Real(12.0);
-            const Real ccff2 = Real(16.0)/Real(12.0);
-            const Real ccff3 = Real(5.0)/Real(12.0);
             AnyCTO(TypeList<CompileTimeOptions<couple_first,couple_second,couple_ab3>>{}, {couple},
             [&] (auto const& fu, auto const& fv) { ParallelFor(xbxD, ybxD, fu, fv); },
             [=] AMREX_GPU_DEVICE (int i, int j, int, auto cpl)
             {
-                if (cpl.value == couple_first) {
-                    rufrc(i,j,0)    -= rhs_ubar(i,j,0);
-                    rhs_ubar(i,j,0) += rufrc(i,j,0);
-                    ru2d(i,j,0,nstp)  = rufrc(i,j,0);
-                } else if (cpl.value == couple_second) {
-                    rufrc(i,j,0)=rufrc(i,j,0)-rhs_ubar(i,j,0);
-                    rhs_ubar(i,j,0)=rhs_ubar(i,j,0)+Real(1.5)*rufrc(i,j,0)-Real(0.5)*ru2d(i,j,0,0);
-                    ru2d(i,j,0,1)=rufrc(i,j,0);
-                    Real r_swap= ru2d(i,j,0,1);
-                    ru2d(i,j,0,1) = ru2d(i,j,0,0);
-                    ru2d(i,j,0,0) = r_swap;
-                } else {
-                    rufrc(i,j,0)=rufrc(i,j,0)-rhs_ubar(i,j,0);
-                    rhs_ubar(i,j,0)=rhs_ubar(i,j,0)+
-                        ccff1*rufrc(i,j,0)-
-                        ccff2*ru2d(i,j,0,0)+
-                        ccff3*ru2d(i,j,0,1);
-                    ru2d(i,j,0,1)=rufrc(i,j,0);
-                    Real r_swap= ru2d(i,j,0,1);
-                    ru2d(i,j,0,1) = ru2d(i,j,0,0);
-                    ru2d(i,j,0,0) = r_swap;
-                }
+                rhs_ubar(i,j,0) = combine_forcing(i,j,rhs_ubar(i,j,0),cpl.value,rufrc,ru2d);
             },
             [=] AMREX_GPU_DEVICE (int i, int j, int, auto cpl)
             {
-                if (cpl.value == couple_first) {
-                    rvfrc(i,j,0)    -= rhs_vbar(i,j,0);
-                    rhs_vbar(i,j,0) += rvfrc(i,j,0);
-                    rv2d(i,j,0,nstp)  = rvfrc(i,j,0);
-                } else if (cpl.value == couple_second) {
-                    rvfrc(i,j,0)=rvfrc(i,j,0)-rhs_vbar(i,j,0);
-                    rhs_vbar(i,j,0)=rhs_vbar(i,j,0)+Real(1.5)*rvfrc(i,j,0)-Real(0.5)*rv2d(i,j,0,0);
-                    rv2d(i,j,0,1)=rvfrc(i,j,0);
-                    Real r_swap= rv2d(i,j,0,1);
-                    rv2d(i,j,0,1) = rv2d(i,j,0,0);
-                    rv2d(i,j,0,0) = r_swap;
-                } else {
-                    rvfrc(i,j,0)=rvfrc(i,j,0)-rhs_vbar(i,j,0);
-                    rhs_vbar(i,j,0)=rhs_vbar(i,j,0)+
-                          ccff1*rvfrc(i,j,0)-
-                          ccff2*rv2d(i,j,0,0)+
-                          ccff3*rv2d(i,j,0,1);
-                    rv2d(i,j,0,1)=rvfrc(i,j,0);
-                    Real r_swap= rv2d(i,j,0,1);
-                    rv2d(i,j,0,1) = rv2d(i,j,0,0);
-                    rv2d(i,j,0,0) = r_swap;
-                }
+                rhs_vbar(i,j,0) = combine_forcing(i,j,rhs_vbar(i,j,0),cpl.value,rvfrc,rv2d);
             });
         }
 
