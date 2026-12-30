@@ -43,7 +43,7 @@ REMORA::Advance (int lev, Real time, Real dt_lev, int iteration, int ncycle)
     reset_uvbar_exchanged(lev);
     int first_replay = -1;
 #ifdef AMREX_USE_GPU
-    // The first pair reads the boundary data at t_old and builds the interface
+    // The first predictor reads the boundary data at t_old and builds the interface
     // flux and ghost bands. A batched fill can populate all three time slots
     // immediately. Scalar fills may need the next pair. Layout, fill time and parent
     // registration stay fixed for the rest of this level's fast steps. On one
@@ -89,10 +89,8 @@ REMORA::Advance (int lev, Real time, Real dt_lev, int iteration, int ncycle)
         }
         return true;
     };
-#endif
-    for (int my_iif = 0; my_iif < nfast_counter; my_iif++) {
-#ifdef AMREX_USE_GPU
-        if ((my_iif == 1 || my_iif == 2) && !ordered && my_iif < nfast && local_steps()) {
+    const auto start_ordered = [&] (int next_pair) {
+        if (!ordered && next_pair < nfast && local_steps()) {
             Gpu::streamSynchronizeAll();
             single.emplace();
             ordered.emplace();
@@ -105,10 +103,23 @@ REMORA::Advance (int lev, Real time, Real dt_lev, int iteration, int ncycle)
                 && vec_ubar[lev]->nGrowVect() == IntVect(NGROW,NGROW,0)
                 && vec_vbar[lev]->nGrowVect() == IntVect(NGROW,NGROW,0)
                 && vec_zeta[lev]->nGrowVect() == IntVect(NGROW+1,NGROW+1,0)) {
-                first_replay = my_iif;
+                first_replay = next_pair;
             }
 #endif
         }
+    };
+#endif
+    for (int my_iif = 0; my_iif < nfast_counter; my_iif++) {
+#ifdef AMREX_USE_GPU
+        if (my_iif == 0 && nfast > 1) {
+            // The first corrector reads the completed predictor, including
+            // its boundary data. Keep its own fill in this pair. Passing
+            // first_replay by value starts deferred fills only at pair 1.
+            advance_2d_onestep(lev, dt_lev, dtfast_lev, my_iif, nfast_counter, first_replay,
+                               [&] { start_ordered(1); });
+            continue;
+        }
+        if (my_iif == 1 || my_iif == 2) { start_ordered(my_iif); }
 #endif
         advance_2d_onestep(lev, dt_lev, dtfast_lev, my_iif, nfast_counter, first_replay);
     }

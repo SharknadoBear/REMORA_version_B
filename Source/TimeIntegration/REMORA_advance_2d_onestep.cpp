@@ -9,9 +9,11 @@ using namespace amrex;
  * @param[in] my_iif         current barotropic time step
  * @param[in] nfast_counter  how many barotropic time steps to do per baroclinic step
  * @param[in] first_replay first pair using combined boundary and transport launches, or -1
+ * @param[in] after_predictor optional callback before the corrector
  */
 void REMORA::advance_2d_onestep (int lev, Real /*dt_lev*/, Real dtfast_lev, int my_iif,
-                                 int nfast_counter, int first_replay)
+                                 int nfast_counter, int first_replay,
+                                 const std::function<void()>& after_predictor)
 {
     bool first_2d_step=(my_iif==0);
 
@@ -39,7 +41,7 @@ void REMORA::advance_2d_onestep (int lev, Real /*dt_lev*/, Real dtfast_lev, int 
     predictor_2d_step=false;
     if (my_iif < nfast_counter - 1) {
 
-        // These are needed to pass ctests
+        if (after_predictor) { after_predictor(); }
 
         advance_2d(lev,
                    vec_rhoS[lev].get(), vec_rhoA[lev].get(),

@@ -1035,9 +1035,11 @@ public:
     void advance_3d_ml (int lev, amrex::Real dt_lev, bool skip_wvel);
 
     /** \brief One fast pair. first_replay is the first pair with cached fills deferred
-     *  to the next transport launch on a single CUDA patch, or -1 for ordinary fills. */
+     *  to the next transport launch on a single CUDA patch, or -1 for ordinary fills.
+     *  after_predictor may switch to ordered execution before the first corrector. */
     void advance_2d_onestep (int lev, amrex::Real dt_lev, amrex::Real dtfast_lev, int my_iif,
-                             int nfast_counter, int first_replay = -1);
+                             int nfast_counter, int first_replay = -1,
+                             const std::function<void()>& after_predictor = {});
 
     /** \brief Perform a 2D predictor (predictor_2d_step=True) or corrector (predictor_2d_step=False) step */
     void advance_2d (int lev,
