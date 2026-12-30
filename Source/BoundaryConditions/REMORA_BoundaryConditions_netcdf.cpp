@@ -273,6 +273,29 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
     const Orientation south(Direction::y, Orientation::low);
     const Orientation north(Direction::y, Orientation::high);
     const NCTimeSeriesBoundary& zeta_series = *boundary_series[lev][bdy_zeta()];
+#ifdef AMREX_USE_CUDA
+    // No horizontal strip or corner can intersect this patch, even at
+    // staggered faces. Preserve every read, missing-value check and time
+    // range error. A later fill at the boundary always requests its own
+    // interpolant, including zeta for the Flather condition.
+    if (lev > 0 && cf_2d_fill_cache == 1 && Gpu::inLaunchRegion()
+        && ParallelDescriptor::NProcs() == 1 && mf_to_fill.boxArray().size() == 1) {
+        const Box fab = amrex::grow(mf_to_fill.boxArray()[0], mf_to_fill.nGrowVect());
+        bool unused = fab.smallEnd(0) > dom_lo.x && fab.bigEnd(0) < dom_hi.x
+                   && fab.smallEnd(1) > dom_lo.y && fab.bigEnd(1) < dom_hi.y;
+        const double t = model_time(time);
+        for (int n = 0; unused && n < ncomp; ++n) {
+            unused = boundary_series[lev][ivar+n]->can_defer_interpolation(t);
+            const auto& bc = domain_bcs_type[bccomp+n];
+            for (int dir = 0; dir < 2; ++dir) {
+                if (bc.lo(dir) == REMORABCType::flather || bc.hi(dir) == REMORABCType::flather) {
+                    unused = unused && zeta_series.can_defer_interpolation(t);
+                }
+            }
+        }
+        if (unused) { return; }
+    }
+#endif
 
     for (int icomp = 0; icomp < ncomp; icomp++) // This covers every tracer if doing scalars
     {

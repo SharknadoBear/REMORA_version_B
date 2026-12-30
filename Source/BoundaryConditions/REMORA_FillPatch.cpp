@@ -913,6 +913,7 @@ REMORA::FillPatch (int lev, Real time, MultiFab& mf_to_fill, Vector<MultiFab*> c
                     (cf_cache_slot == 1 && FPr_vbar[lev-1].CanReplaySet(mf_to_fill, time)))) {
                 if (!fill_interior_ghosts(*cache->vals, mf_to_fill, 0, 3, cmf, ctime, time,
                                           geom[lev-1], geom[lev], refRatio(lev-1), mapper)) {
+                    SynchronousFill sync;
                     const Vector<BCRec> bcs(3, domain_bcs_type[bccomp]);
                     amrex::FillPatchTwoLevels(*cache->vals, mf_to_fill.nGrowVect(), IntVect(0),
                                               time, cmf, ctime, fmf, ftime, 0, 0, 3,

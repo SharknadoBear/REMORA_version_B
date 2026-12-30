@@ -44,6 +44,17 @@ class NCTimeSeriesBoundary
          *         interpolated data as they are. */
         void update_interpolated_to_time (double time);
 
+        /** \brief An interior patch without any strip intersections can
+         *  leave the interpolant at its actual time. Still read and check
+         *  records at each change of interval. The lower end may belong to
+         *  the preceding interval, so treat it conservatively. */
+        [[nodiscard]] bool can_defer_interpolation (double time) const noexcept
+        {
+            return tide_periods.empty() && (m_sides.empty()
+                || (have_interp && interp_time == time)
+                || (i_time_before >= 0 && time_before < time && time <= time_after));
+        }
+
         /** \brief Data interpolated to the last time given to update_interpolated_to_time, on
          *         the strip one point thick outside horizontal side ori. A side that takes no
          *         boundary data holds 0. */

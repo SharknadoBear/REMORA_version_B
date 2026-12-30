@@ -73,6 +73,15 @@ public:
     void FillSetKept (amrex::MultiFab& mf, amrex::Real time,
                       amrex::Vector<amrex::BCRec> const& bcs, bool check);
 
+    /** \brief A fresh set can keep the existing mask list and allocation.
+     *  This checks only the layout. The values must still be recomputed. */
+    [[nodiscard]] bool SetStorageReady (const amrex::MultiFab& mf) const
+    {
+        return m_set_pure == 1 && m_kept && m_set_pts.matches(*m_cf_mask)
+            && m_kept->boxArray() == mf.boxArray()
+            && m_kept->DistributionMap() == mf.DistributionMap();
+    }
+
     /** \brief A replay uses only the device copy. A fresh fill may communicate. */
     [[nodiscard]] bool CanReplaySet (const amrex::MultiFab& mf, amrex::Real time) const
     {

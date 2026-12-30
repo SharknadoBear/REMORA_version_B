@@ -1993,6 +1993,35 @@ REMORA::fill_2d_from_parent (int lev, Real time, int knew, int know, Real dt2d,
                              const MultiFab& zeta_know)
 {
     BL_PROFILE("REMORA::fill_2d_from_parent()");
+#ifdef AMREX_USE_CUDA
+    // On a cache miss the set faces and all three ghost slots still
+    // need fresh values. Once the layout and point lists exist, those
+    // kernels can run in order without a host wait after each pass.
+    OrderedPatchLoops local(grids[lev].size(),geom[lev].periodicity());
+    const auto ready = [&] () {
+        if (!can_order_fine_fills(lev) || !cf_2d_interior(lev)
+            || int(cf_crse_gen.size()) < lev || int(cf_2d_cache.size()) <= lev
+            || !FPr_ubar[lev-1].SetStorageReady(*vec_ubar[lev])
+            || !FPr_vbar[lev-1].SetStorageReady(*vec_vbar[lev])) { return false; }
+        const MultiFab* mfs[] = {vec_ubar[lev].get(), vec_vbar[lev].get(), vec_zeta[lev].get()};
+        for (int n = 0; n < 3; ++n) {
+            const auto& c = cf_2d_cache[lev][n];
+            if (!c.vals || c.vals->nComp() != mfs[n]->nComp() ||
+                !c.pts.matches(*mfs[n])) { return false; }
+        }
+#ifdef REMORA_USE_NETCDF
+        if (solverChoice.boundary_from_netcdf) {
+            for (int field : {bdy_ubar(), bdy_vbar(), bdy_zeta()}) {
+                if (!boundary_series[lev][field]->can_defer_interpolation(model_time(time))) {
+                    return false;
+                }
+            }
+        }
+#endif
+        return true;
+    };
+    local.start(ready());
+#endif
     // The last argument names the cf_2d_cache slot: within a parent step these fills
     // repeat for the same few (component, time) pairs
     FillPatch(lev, time, *vec_ubar[lev], GetVecOfPtrs(vec_ubar), ubar_bc(), bdy_ubar(),
