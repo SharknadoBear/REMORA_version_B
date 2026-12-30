@@ -5,6 +5,89 @@
 
 using namespace amrex;
 
+#ifdef AMREX_USE_CUDA
+namespace {
+// For a zero-width set region on one nonperiodic patch, only its two
+// outermost normal faces can be set. On a coarse-aligned grid there are
+// no intermediate normal faces to fill. Gather just the transverse
+// neighbours needed by AMReX, preserving all components for its limiter.
+template <int Dir, int N>
+void fill_aligned_faces (MultiFab& fine, MultiFab const& old_data, MultiFab const& new_data,
+                         iMultiFab const& mask, int set, Real a, Real b, IntVect ratio, Box dom)
+{
+    BL_PROFILE("REMORAFillPatcher::fill_aligned_faces()");
+    const Box& bx = fine.boxArray()[0];
+    const int first = bx.smallEnd(Dir), last = bx.bigEnd(Dir);
+    const int low = bx.smallEnd(1-Dir), length = bx.length(1-Dir), bottom = bx.smallEnd(2);
+    const auto dst = fine.array(0);
+    const auto flag = mask.const_array(0);
+    const auto old = old_data.const_array(0), next = new_data.const_array(0);
+    ParallelFor(2*Long(length)*bx.length(2), [=] AMREX_GPU_DEVICE (Long p) noexcept
+    {
+        const int r = (p / length) % 2 == 0 ? first : last;
+        const int t = low + int(p % length);
+        const int i = Dir == 0 ? r : t;
+        const int j = Dir == 0 ? t : r;
+        const int k = bottom + int(p/(2*Long(length)));
+        if (flag(i,j,k) != set) { return; }
+
+        constexpr int dx = Dir == 1, dy = Dir == 0;
+        const int ic = amrex::coarsen(i,ratio[0]);
+        const int jc = amrex::coarsen(j,ratio[1]);
+        const int ct = Dir == 0 ? jc : ic;
+        const bool slope = ratio[1-Dir] > 1 && ct != dom.smallEnd(1-Dir)
+                         && ct != dom.bigEnd(1-Dir);
+        Real values[3*N], slopes[N];
+        Array4<Real> donor(values, Dim3{ic-dx,jc-dy,k}, Dim3{ic+dx+1,jc+dy+1,k+1}, N);
+        Array4<Real> scratch(slopes, Dim3{i,j,k}, Dim3{i+1,j+1,k+1}, N);
+        for (int s = -1; s <= 1; ++s) {
+            if (s != 0 && !slope) { continue; }
+            const int x = ic+s*dx, y = jc+s*dy;
+            for (int n = 0; n < N; ++n) {
+                // Match MultiFab::LinComb, including both terms at the endpoints.
+                donor(x,y,k,n) = a*old(x,y,k,n) + b*next(x,y,k,n);
+            }
+        }
+        interp_face_reg(i,j,k,ratio,dst,0,donor,scratch,N,dom,Dir);
+    });
+    Gpu::streamSynchronize();
+}
+}
+
+bool REMORAFillPatcher::FillAlignedSet (MultiFab& mf, Real a, Real b)
+{
+    if (!Gpu::inLaunchRegion() || Gpu::inNoSyncRegion() || ParallelDescriptor::NProcs() != 1
+        || m_nghost_subset != 0 || m_interp != &face_cons_linear_interp
+        || m_ratio[2] != 1 || m_fgeom.isAnyPeriodic()
+        || m_cgeom.isAnyPeriodic() || m_fba.size() != 1 || mf.boxArray() != m_fba
+        || mf.DistributionMap() != m_fdm || mf.nComp() < m_ncomp
+        || (m_ncomp != 1 && m_ncomp != 3)) { return false; }
+
+    const Box& box = m_fba[0];
+    const auto type = box.ixType();
+    if (type[0]+type[1]+type[2] != 1 || !amrex::enclosedCells(box).coarsenable(m_ratio)) {
+        return false;
+    }
+    // The z faces at the top and bottom of a full column are physical
+    // boundaries. BuildMask explicitly clears both at zero width.
+    if (type[2]) {
+        return box.smallEnd(2) == m_fgeom.Domain().smallEnd(2)
+            && box.bigEnd(2) == m_fgeom.Domain().bigEnd(2)+1;
+    }
+    const auto& old = *m_cf_crse_data_old;
+    const auto& next = *m_cf_crse_data_new;
+    const auto& mask = *m_cf_mask;
+    const auto dom = m_cgeom.Domain();
+    if (type[0]) {
+        if (m_ncomp == 1) { fill_aligned_faces<0,1>(mf,old,next,mask,m_set_mask,a,b,m_ratio,dom); }
+        else { fill_aligned_faces<0,3>(mf,old,next,mask,m_set_mask,a,b,m_ratio,dom); }
+    } else {
+        if (m_ncomp == 1) { fill_aligned_faces<1,1>(mf,old,next,mask,m_set_mask,a,b,m_ratio,dom); }
+        else { fill_aligned_faces<1,3>(mf,old,next,mask,m_set_mask,a,b,m_ratio,dom); }
+    }
+    return true;
+}
+#endif
 
 /**
  * @param[in] fba    BoxArray of data to be filled at fine level

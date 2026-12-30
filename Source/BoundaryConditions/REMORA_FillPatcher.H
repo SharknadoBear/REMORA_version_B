@@ -104,6 +104,9 @@ public:
                BC& cbc, amrex::Vector<amrex::BCRec> const& bcs, int mask_val);
 
 private:
+#ifdef AMREX_USE_CUDA
+    bool FillAlignedSet (amrex::MultiFab& mf, amrex::Real a, amrex::Real b);
+#endif
 
     amrex::BoxArray m_fba;
     amrex::BoxArray m_cba;
@@ -187,6 +190,9 @@ REMORAFillPatcher::Fill (amrex::MultiFab& mf, amrex::Real time,
 
     // Boundary condition operator
     cbc(*(m_cf_crse_data_old), 0, m_ncomp, amrex::IntVect(0), time, 0);
+#ifdef AMREX_USE_CUDA
+    if (mask_val == m_set_mask && FillAlignedSet(mf, fac_old, fac_new)) { return; }
+#endif
 
     // Coarse MF to hold time interpolated data
     amrex::MultiFab crse_data_time_interp(m_cf_crse_data_old->boxArray(),
