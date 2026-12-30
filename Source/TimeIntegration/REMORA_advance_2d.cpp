@@ -512,10 +512,14 @@ struct FreeSurfaceAndFluxes : ScratchFields
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
     void visc_rho (int i, int j, Array4<Real const> const& coeff = {}) const noexcept
     {
-        const Real cff = Real(0.5)*(zeta(i,j,0,krhs)+h(i,j,0)) * ( metr(i,j,0,MetricR::pmon_r) *
+        // The CUDA tile already reads both inverse spacings. Evaluate the
+        // ratios in the same order as set_derived_metrics, in FP64.
+        const Real pm_on = Cached ? pm(i,j,0)/pn(i,j,0) : metr(i,j,0,MetricR::pmon_r);
+        const Real pn_om = Cached ? pn(i,j,0)/pm(i,j,0) : metr(i,j,0,MetricR::pnom_r);
+        const Real cff = Real(0.5)*(zeta(i,j,0,krhs)+h(i,j,0)) * ( pm_on *
                                     ( (pn(i  ,j,0) + pn(i+1,j,0)) * ubar(i+1,j,0,krhs)-
                                       (pn(i-1,j,0) + pn(i  ,j,0)) * ubar(i  ,j,0,krhs) )-
-                                                metr(i,j,0,MetricR::pnom_r) *
+                                                pn_om *
                                     ( (pm(i,j  ,0) + pm(i,j+1,0)) * vbar(i,j+1,0,krhs)-
                                       (pm(i,j-1,0) + pm(i,j  ,0)) * vbar(i,j  ,0,krhs) ) );
         if constexpr (Cached) {
@@ -589,13 +593,23 @@ struct FreeSurfaceAndFluxes : ScratchFields
     void visc_psi (int i, int j, Array4<Real const> const& coeff = {},
                    Real tile_mask = one) const noexcept
     {
+        Real pm_on, pn_om;
+        if constexpr (Cached) {
+            const Real sum_pm = pm(i-1,j-1,0)+pm(i-1,j,0)+pm(i,j-1,0)+pm(i,j,0);
+            const Real sum_pn = pn(i-1,j-1,0)+pn(i-1,j,0)+pn(i,j-1,0)+pn(i,j,0);
+            pm_on = sum_pm/sum_pn;
+            pn_om = sum_pn/sum_pm;
+        } else {
+            pm_on = metp(i,j,0,MetricP::pmon_p);
+            pn_om = metp(i,j,0,MetricP::pnom_p);
+        }
         const Real cff = (Cached ? tile_mask : mskp(i,j,0)) * Real(0.125) *
                     ((zeta(i-1,j  ,0,krhs)+h(i-1,j  ,0)) + (zeta(i,j  ,0,krhs)+h(i,j  ,0))+
                      (zeta(i-1,j-1,0,krhs)+h(i-1,j-1,0)) + (zeta(i,j-1,0,krhs)+h(i,j-1,0)))*
-                    (metp(i,j,0,MetricP::pmon_p)*
+                    (pm_on*
                      ((pn(i  ,j-1,0)+pn(i  ,j,0))*vbar(i  ,j,0,krhs)-
                       (pn(i-1,j-1,0)+pn(i-1,j,0))*vbar(i-1,j,0,krhs))+
-                     metp(i,j,0,MetricP::pnom_p)*
+                     pn_om*
                      ((pm(i-1,j  ,0)+pm(i,j  ,0))*ubar(i,j  ,0,krhs)-
                       (pm(i-1,j-1,0)+pm(i,j-1,0))*ubar(i,j-1,0,krhs)));
         if constexpr (Cached) {
@@ -1336,7 +1350,10 @@ REMORA::advance_2d (int lev,
         // ghost ring of zeta, has one owner. Neither stencil reads knew.
         if (Gpu::inLaunchRegion() && std::is_same_v<Real,double> && direct
             && !nudge && use_cor && use_curv && upstream3
-            && knew != kstp && knew != krhs && tbxp1D == rbx) {
+            && knew != kstp && knew != krhs && tbxp1D == rbx
+            && (kstp == 0 || kstp == 1) && ptsk == 1-kstp
+            && (scheme == first_step || (predictor_2d_step
+                ? (krhs == ptsk && knew == 2) : (knew == ptsk && krhs == 2)))) {
             constexpr int nx = 32;
             constexpr int ny = 8;
             constexpr int threads = nx * ny;
@@ -1375,10 +1392,15 @@ REMORA::advance_2d (int lev,
                     }
                 });
             }
-            AnyCTO(TypeList<CompileTimeOptions<first_step,leapfrog,adams_moulton>>{}, {scheme},
+            // Specialize the two choices of kstp. Only after the first
+            // pair do they also determine the read and write slots.
+            AnyCTO(TypeList<CompileTimeOptions<first_step,leapfrog,adams_moulton>,
+                            CompileTimeOptions<0,1>>{}, {scheme, kstp},
             [&] (auto const& f) { amrex::launch<threads>(blocks_x * blocks_y, Gpu::gpuStream(), f); },
-            [=] AMREX_GPU_DEVICE (auto sch) noexcept
+            [=] AMREX_GPU_DEVICE (auto sch, auto start) noexcept
             {
+                constexpr int curr = decltype(start)::value;
+                constexpr bool pred = decltype(sch)::value == leapfrog;
                 __shared__ Real temp[threads * (rhs_ubar_comp + n_flux_comps)];
                 const int tx = threadIdx.x % nx;
                 const int ty = threadIdx.x / nx;
@@ -1390,6 +1412,13 @@ REMORA::advance_2d (int lev,
                 const Dim3 first{x0, y0, 0};
                 const Dim3 end{x0 + nx, y0 + ny, 1};
                 auto s = fs;
+                s.kstp = curr;
+                s.ptsk = 1 - curr;
+                if (decltype(sch)::value != first_step) {
+                    s.krhs = pred ? 1 - curr : 2;
+                    s.knew = pred ? 2 : 1 - curr;
+                    s.store_rhs = pred;
+                }
                 s.scr = Array4<Real>(temp, first, end, rhs_ubar_comp);
                 s.flx = Array4<Real>(temp + threads * rhs_ubar_comp, first, end, n_flux_comps);
                 constexpr std::integral_constant<int,1> on{};
@@ -1414,6 +1443,10 @@ REMORA::advance_2d (int lev,
                 __syncthreads();
                 if (tx > 0 && tx < nx - 1 && ty > 0 && ty < ny - 1) {
                     auto m = ms;
+                    m.kstp = s.kstp;
+                    m.ptsk = s.ptsk;
+                    m.knew = s.knew;
+                    m.krhs = s.krhs;
                     m.scr = s.scr;
                     m.flx = s.flx;
                     constexpr std::integral_constant<int,decltype(sch)::value == adams_moulton> am3{};
