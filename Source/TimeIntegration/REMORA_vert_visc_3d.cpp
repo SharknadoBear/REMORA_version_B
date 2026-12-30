@@ -1,4 +1,5 @@
 #include <REMORA.H>
+#include "REMORA_VerticalColumn.H"
 
 using namespace amrex;
 
@@ -64,7 +65,6 @@ REMORA::vert_visc_3d (const Box& phi_bx, const int ioff, const int joff,
     AMREX_ASSERT(phi_bx.smallEnd(2) == 0 && phi_bx.bigEnd(2) == N);
 
     const Box bx2d = makeSlab(phi_bx,2,0);
-    const Real sixth = one / Real(6.0);
 
     // Where the face lies: 0 for a tracer at the cell center, 1 for u, 2 for v
     AMREX_ASSERT(ioff + joff <= 1);
@@ -99,17 +99,11 @@ REMORA::vert_visc_3d (const Box& phi_bx, const int ioff, const int joff,
         const Real AKp1  = face_avg<IO,JO>(Akv,i,j,k+1);
 
         const Real oHzkm1 = one / Hzkm1;
-        const Real oHz    = one / Hzk;
 
         const Real gam = (drag_uv && k == 1) ? implicit_drag_factor(bstr(i,j,0), vel_old(i,j,0), dt_lev, oHzkm1) : one;
 
-        const Real FC  = sixth * Hzkm1 - dt_lev * AKm1 / Hzkm1;
-        const Real CFk = sixth * Hzk   - dt_lev * AKp1 / Hzk;
-        const Real BC  = third * (Hzkm1 + Hzk) + dt_lev * AK * (gam * oHzkm1 + oHz);
-
-        const Real cff = one / (BC - FC * CFm1);
-        cf = CFk * cff;
-        dc = cff * (phi(i,j,k,nnew) - gam * phi(i,j,k-1,nnew) - FC * DCm1);
+        remora_column::eliminate(dt_lev, gam, Hzkm1, Hzk, AKm1, AK, AKp1,
+                                 phi(i,j,k-1,nnew), phi(i,j,k,nnew), CFm1, DCm1, cf, dc);
     };
 
     //
@@ -129,14 +123,7 @@ REMORA::vert_visc_3d (const Box& phi_bx, const int ioff, const int joff,
         if (drag_uv && k == 0) {
             phi(i,j,k) = implicit_drag_factor(bstr(i,j,0), vel_old(i,j,0), dt_lev, oHz) * (phi(i,j,k) + dt_lev * oHz * flux_top);
         } else {
-#if defined(__CUDA_ARCH__)
-            // The separate CUDA sweep rounds the top flux, then contracts
-            // the bottom product with the subtraction. Keep that order even
-            // when the next level reuses this interface as its top flux.
-            const Real divergence = std::fma(-DCk, Ak_bot, flux_top);
-#else
-            const Real divergence = flux_top - DCk * Ak_bot;
-#endif
+            const Real divergence = remora_column::divergence(flux_top, DCk, Ak_bot);
             phi(i,j,k) += dt_lev * oHz * divergence;
         }
         return DCk;

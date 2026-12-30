@@ -1,9 +1,78 @@
 #include <REMORA.H>
 #include <REMORA_BoxLocalLoops.H>
 #include "REMORA_TracerFluxes.H"
+#include "REMORA_VerticalColumn.H"
 #include <AMReX_OpenMP.H>
 
 using namespace amrex;
+
+#ifdef AMREX_USE_CUDA
+namespace {
+constexpr int velocity_column_layers = 12;
+
+// A single thread follows the existing velocity column calculation from
+// the explicit RHS through the implicit solve and the mean correction.
+// Keep both directional sweeps and the bottom-up transport sum in order.
+template<int IO, int JO>
+void velocity_column (Box const& box, const Array4<Real>& phi, const Array4<Real>& rhs,
+                      const Array4<const Real>& Hz, const Array4<const Real>& Akv,
+                      const Array4<const Real>& pm, const Array4<const Real>& pn,
+                      const Array4<const Real>& length, const Array4<const Real>& transport,
+                      const Array4<const Real>& mask, Real cff, Real dt_lev, int N)
+{
+    ParallelFor(makeSlab(box,2,0), [=] AMREX_GPU_DEVICE (int i, int j, int)
+    {
+        constexpr int width = velocity_column_layers;
+        const int im = i-IO, jm = j-JO;
+        const Real force = cff * (pm(i,j,0)+pm(im,jm,0)) * (pn(i,j,0)+pn(im,jm,0));
+        GpuArray<Real,width> q, cf, dc;
+        const auto H = [=] (int k) { return Real(0.5)*(Hz(im,jm,k)+Hz(i,j,k)); };
+        const auto A = [=] (int k) { return Real(0.5)*(Akv(im,jm,k)+Akv(i,j,k)); };
+        Real prev_cf = zero, prev_dc = zero;
+        AMREX_UNROLL_LOOP(12)
+        for (int k = 0; k < width; ++k) {
+            if (k <= N) {
+                const Real v = phi(i,j,k) + force*rhs(i,j,k);
+                q[k] = v * (two / (Hz(im,jm,k)+Hz(i,j,k)));
+                if (k > 0) {
+                    remora_column::eliminate(dt_lev, one, H(k-1), H(k), A(k-1), A(k), A(k+1),
+                                             q[k-1], q[k], prev_cf, prev_dc, cf[k], dc[k]);
+                    prev_cf = cf[k];
+                    prev_dc = dc[k];
+                }
+            }
+        }
+        Real next_dc = zero;
+        AMREX_UNROLL_LOOP(12)
+        for (int k = width-1; k>=0; --k) {
+            if (k <= N) {
+                const Real here = k>0 ? dc[k] - cf[k]*next_dc : zero;
+                const Real top = next_dc*A(k+1);
+                const Real divergence = remora_column::divergence(top, here, A(k));
+                q[k] += dt_lev * (one/H(k)) * divergence;
+                next_dc=here;
+            }
+        }
+        Real depth = H(0);
+        Real total = q[0]*depth;
+        AMREX_UNROLL_LOOP(11)
+        for (int k=1; k<width; ++k) {
+            if (k <= N) {
+                const Real dz = H(k);
+                depth += dz;
+                total += q[k]*dz;
+            }
+        }
+        const Real ds = length(i,j,0);
+        const Real correction = (total*ds - transport(i,j,0)) * (one/(depth*ds));
+        AMREX_UNROLL_LOOP(12)
+        for (int k=0; k<width; ++k) {
+            if (k <= N) { phi(i,j,k) = (q[k]-correction)*mask(i,j,0); }
+        }
+    });
+}
+} // namespace
+#endif
 
 /** Corresponds to step3d_uv.F and step3d_t.F in ROMS
  *
@@ -130,6 +199,19 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
             cff=Real(0.25)*dt_lev*Real(23.0)/Real(12.0);
         }
 
+#ifdef AMREX_USE_CUDA
+        // Restrict fusion to the explicit velocity RHS and drag path.
+        // The implicit vertical advection and bottom drag use their
+        // original ordering. Larger columns use the existing sweeps.
+        if (Gpu::inLaunchRegion() && std::is_same_v<Real,double> &&
+            N >= 0 && N < velocity_column_layers && nnew == 0 && nrhs == 0 &&
+            xbx.smallEnd(2)==0 && xbx.bigEnd(2)==N && ybx.smallEnd(2)==0 && ybx.bigEnd(2)==N &&
+            !solverChoice.vert_adv_implicit && !solverChoice.implicit_bdrag) {
+            velocity_column<1,0>(xbx,u,ru,Hz,Akv,pm,pn,on_u,DU_avg1,msku,cff,dt_lev,N);
+            velocity_column<0,1>(ybx,v,rv,Hz,Akv,pm,pn,om_v,DV_avg1,mskv,cff,dt_lev,N);
+            continue;
+        }
+#endif
         ParallelFor(xbx, [=] AMREX_GPU_DEVICE (int i, int j, int k)
         {
             u(i,j,k) += cff * (pm(i,j,0)+pm(i-1,j,0)) * (pn(i,j,0)+pn(i-1,j,0)) * ru(i,j,k,nrhs);
