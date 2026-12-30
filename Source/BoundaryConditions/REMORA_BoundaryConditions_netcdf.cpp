@@ -7,23 +7,58 @@ using namespace amrex;
 
 #ifdef REMORA_USE_NETCDF
 namespace {
+
+// With file data on only one axis, the physical boundary fill has already
+// completed the transverse strip. At an end point the same thread can supply
+// the value from the new edge and read the other operand one point inwards.
+// Restrict this path to a full single-patch ring with one point per corner.
+struct EdgeEnds
+{
+    int first, last;
+
+    template <int Dir, int Inward>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    void finish (Array4<Real> const& a, int n, int i, int j, int k) const noexcept
+    {
+        const int p = Dir == 0 ? j : i;
+        if (p != first && p != last) { return; }
+        const int shift = p == first ? -1 : 1;
+        if constexpr (Dir == 0) {
+            a(i,j+shift,k,n) = Real(0.5) * (a(i,j,k,n) + a(i+Inward,j+shift,k,n));
+        } else {
+            a(i+shift,j,k,n) = Real(0.5) * (a(i+shift,j+Inward,k,n) + a(i,j,k,n));
+        }
+    }
+};
+
 // Opposite strips of a sufficiently wide domain have independent stencils.
 // Keep x before y, corners last and the original order for thin domains.
 template <class Low, class High>
-void fill_opposing_edges (int dir, const Box& low, const Box& high,
+void fill_opposing_edges (int dir, int merged_type, const Box& low, const Box& high,
                           Low const& apply_low, High const& apply_high)
 {
 #ifdef AMREX_USE_GPU
     if (Gpu::inLaunchRegion() && low.ok() && high.ok()
         && high.smallEnd(dir) - low.bigEnd(dir) > 4) {
-        ParallelFor(low, high, apply_low, apply_high);
+        AnyCTO(TypeList<CompileTimeOptions<0,REMORABCType::flather,REMORABCType::chapman>>{},
+               {merged_type},
+               [&] (auto const& a, auto const& b) { ParallelFor(low, high, a, b); },
+               apply_low, apply_high);
         return;
     }
 #else
-    amrex::ignore_unused(dir);
+    amrex::ignore_unused(dir, merged_type);
 #endif
-    if (low.ok()) { ParallelFor(low, apply_low); }
-    if (high.ok()) { ParallelFor(high, apply_high); }
+    if (low.ok()) {
+        ParallelFor(low, [=] AMREX_GPU_DEVICE (int i, int j, int k) {
+            apply_low(i,j,k,std::integral_constant<int,0>{});
+        });
+    }
+    if (high.ok()) {
+        ParallelFor(high, [=] AMREX_GPU_DEVICE (int i, int j, int k) {
+            apply_high(i,j,k,std::integral_constant<int,0>{});
+        });
+    }
 }
 }
 
@@ -219,20 +254,47 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
             // zhi: ori = 5
 
             auto bcr = bcrs[0];
+            const EdgeEnds ends_x{dom_lo.y + mf_index_type[1], dom_hi.y - mf_index_type[1]};
+            const EdgeEnds ends_y{dom_lo.x + mf_index_type[0], dom_hi.x - mf_index_type[0]};
+            const bool open_x = apply_west && apply_east && !apply_south && !apply_north;
+            const bool open_y = apply_south && apply_north && !apply_west && !apply_east;
+            const auto simple_pair = [&] (int dir) {
+                const int type = bcr.lo(dir);
+                return type == bcr.hi(dir)
+                    && (type == REMORABCType::flather || type == REMORABCType::chapman);
+            };
+            // The merged launch below needs both strips. Their tangent end
+            // points must abut the four one-cell corner intersections.
+            const bool finish_edges = Gpu::inLaunchRegion() && Gpu::inStreamOrderedRegion()
+                && lev == 0 && icomp_calc != icomp_to_fill
+                && (bccomp == ubar_bc() || bccomp == vbar_bc() || bccomp == zeta_bc())
+                && mf_to_fill.boxArray().size() == 1 && !geom[lev].isAnyPeriodic()
+                && ((open_x && simple_pair(0)) || (open_y && simple_pair(1)))
+                && ends_x.last-ends_x.first > 4 && ends_y.last-ends_y.first > 4
+                && xlo_ylo.ok() && xlo_yhi.ok() && xhi_ylo.ok() && xhi_yhi.ok()
+                && xlo_ylo.numPts() == 1 && xlo_yhi.numPts() == 1
+                && xhi_ylo.numPts() == 1 && xhi_yhi.numPts() == 1
+                && xlo.smallEnd(1) == ends_x.first-1 && xlo.bigEnd(1) == ends_x.last+1
+                && xhi.smallEnd(1) == ends_x.first-1 && xhi.bigEnd(1) == ends_x.last+1
+                && ylo.smallEnd(0) == ends_y.first-1 && ylo.bigEnd(0) == ends_y.last+1
+                && yhi.smallEnd(0) == ends_y.first-1 && yhi.bigEnd(0) == ends_y.last+1
+                && xlo.bigEnd(0) == ends_y.first-1 && xhi.smallEnd(0) == ends_y.last+1
+                && ylo.bigEnd(1) == ends_x.first-1 && yhi.smallEnd(1) == ends_x.last+1;
 
-            fill_opposing_edges(0,
+            fill_opposing_edges(0, finish_edges && open_x ? bcr.lo(0) : 0,
                 !xlo.isEmpty() && apply_west ? grow(xlo_edge,IntVect(0,-1,0)) : Box(),
                 !xhi.isEmpty() && apply_east ? grow(xhi_edge,IntVect(0,-1,0)) : Box(),
-                [=] AMREX_GPU_DEVICE (int i, int j, int k)
+                [=] AMREX_GPU_DEVICE (int i, int j, int k, auto merged)
                 {
+                    const int type = merged.value ? merged.value : bcr.lo(0);
                     Real bry_val = bdatxlo(ubound(xlo).x,j,k,0);
-                    if (bcr.lo(0) == REMORABCType::clamped) {
+                    if (type == REMORABCType::clamped) {
                         // Land in the first interior cell leaves the boundary value as it is
                         const Real w = (mask_arr(i+1,j,0) == Real(0.0)) ? Real(0.0) : wx;
                         const Real val = (w == Real(0.0)) ? bry_val
                             : (Real(1.0) - w) * bry_val + w * dest_arr(i+1,j,k,icomp+icomp_to_fill);
                         dest_arr(i,j,k,icomp+icomp_to_fill) = val * mask_arr(i,j,0);
-                    } else if (bcr.lo(0) == REMORABCType::flather) {
+                    } else if (type == REMORABCType::flather) {
                         Real bry_val_zeta = bdatxlo_zeta(ubound(xlo).x-1,j,k,0);
                         Real cff = one / (Real(0.5) * (h_arr(dom_lo.x-1,j,0) + zeta_arr(dom_lo.x-1,j,0,icomp_calc)
                                                      + h_arr(dom_lo.x,j,0) + zeta_arr(dom_lo.x,j,0,icomp_calc)));
@@ -240,7 +302,7 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         dest_arr(i,j,k,icomp+icomp_to_fill) = (bry_val
                                 - Cx * (Real(0.5) * (zeta_arr(dom_lo.x-1,j,0,icomp_calc) + zeta_arr(dom_lo.x,j,0,icomp_calc))
                                     - bry_val_zeta)) * mask_arr(i,j,0);
-                    } else if (bcr.lo(0) == REMORABCType::chapman) {
+                    } else if (type == REMORABCType::chapman) {
                         Real cff = dt_calc * Real(0.5) * (pm(dom_lo.x,j-mf_index_type[1],0) + pm(dom_lo.x,j,0));
                         Real cff1 = std::sqrt(l_g * Real(0.5) * (h_arr(dom_lo.x,j-mf_index_type[1],0)
                                     + zeta_arr(dom_lo.x,j-mf_index_type[1],0,icomp_calc) + h_arr(dom_lo.x,j,0)
@@ -249,7 +311,7 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         Real cff2 = one / (one + Cx);
                         dest_arr(i,j,k,icomp+icomp_to_fill) = cff2 * (dest_arr(dom_lo.x-1,j,k,icomp_calc)
                                 + Cx * dest_arr(dom_lo.x,j,k,icomp+icomp_to_fill)) * mask_arr(i,j,0);
-                    } else if (bcr.lo(0) == REMORABCType::orlanski_rad_nudge) {
+                    } else if (type == REMORABCType::orlanski_rad_nudge) {
                         Real grad_lo_im1   = (calc_arr(dom_lo.x+mf_index_type[0]-1,j  ,k,icomp+icomp_to_fill_calc) - calc_arr(dom_lo.x-1+mf_index_type[0],j-1,k,icomp+icomp_to_fill_calc));
                         Real grad_lo       = (calc_arr(dom_lo.x+mf_index_type[0]  ,j  ,k,icomp+icomp_to_fill_calc) - calc_arr(dom_lo.x  +mf_index_type[0],j-1,k,icomp+icomp_to_fill_calc));
                         Real grad_lo_imjp1 = (calc_arr(dom_lo.x+mf_index_type[0]-1,j+1,k,icomp+icomp_to_fill_calc) - calc_arr(dom_lo.x-1+mf_index_type[0],j  ,k,icomp+icomp_to_fill_calc));
@@ -277,21 +339,25 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         dest_arr(i,j,k,icomp+icomp_to_fill) = (cff * calc_arr(dom_lo.x-1+mf_index_type[0],j,k,icomp+icomp_to_fill_calc) + Cx * dest_arr(dom_lo.x+mf_index_type[0],j,k,icomp+icomp_to_fill)) / (cff+Cx);
                         dest_arr(i,j,k,icomp+icomp_to_fill) = mask_arr(i,j,0) * (dest_arr(dom_lo.x-1+mf_index_type[0],j,k,icomp+icomp_to_fill) + tau * (bry_val - calc_arr(dom_lo.x-1+mf_index_type[0],j,k,icomp+icomp_to_fill_calc)));
                     }
+                    if (merged.value != 0) {
+                        ends_x.finish<0,1>(dest_arr, icomp+icomp_to_fill, i,j,k);
+                    }
                     // A single thread owns the edge and its outward strip.
                     for (int g = xlo.smallEnd(0); g < i; ++g) {
                         dest_arr(g,j,k,icomp+icomp_to_fill) = dest_arr(i,j,k,icomp+icomp_to_fill);
                     }
                 },
-                [=] AMREX_GPU_DEVICE (int i, int j, int k)
+                [=] AMREX_GPU_DEVICE (int i, int j, int k, auto merged)
                 {
+                    const int type = merged.value ? merged.value : bcr.hi(0);
                     Real bry_val = bdatxhi(lbound(xhi).x,j,k,0);
-                    if (bcr.hi(0) == REMORABCType::clamped) {
+                    if (type == REMORABCType::clamped) {
                         // Land in the first interior cell leaves the boundary value as it is
                         const Real w = (mask_arr(i-1,j,0) == Real(0.0)) ? Real(0.0) : wx;
                         const Real val = (w == Real(0.0)) ? bry_val
                             : (Real(1.0) - w) * bry_val + w * dest_arr(i-1,j,k,icomp+icomp_to_fill);
                         dest_arr(i,j,k,icomp+icomp_to_fill) = val * mask_arr(i,j,0);
-                    } else if (bcr.hi(0) == REMORABCType::flather) {
+                    } else if (type == REMORABCType::flather) {
                         Real bry_val_zeta = bdatxhi_zeta(lbound(xhi).x,j,k,0);
                         Real cff = one / (Real(0.5) * (h_arr(dom_hi.x-1,j,0) + zeta_arr(dom_hi.x-1,j,0,icomp_calc)
                                                      + h_arr(dom_hi.x,j,0) + zeta_arr(dom_hi.x,j,0,icomp_calc)));
@@ -299,7 +365,7 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         dest_arr(i,j,k,icomp+icomp_to_fill) = (bry_val
                                 + Cx * (Real(0.5) * (zeta_arr(dom_hi.x-1,j,0,icomp_calc) + zeta_arr(dom_hi.x,j,0,icomp_calc))
                                     - bry_val_zeta)) * mask_arr(i,j,0);
-                    } else if (bcr.hi(0) == REMORABCType::chapman) {
+                    } else if (type == REMORABCType::chapman) {
                         Real cff = dt_calc * Real(0.5) * (pm(dom_hi.x,j-mf_index_type[1],0) + pm(dom_hi.x,j,0));
                         Real cff1 = std::sqrt(l_g * Real(0.5) * (h_arr(dom_hi.x,j-mf_index_type[1],0)
                                     + zeta_arr(dom_hi.x,j-mf_index_type[1],0,icomp_calc) + h_arr(dom_hi.x,j,0)
@@ -308,7 +374,7 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         Real cff2 = one / (one + Cx);
                         dest_arr(i,j,k,icomp+icomp_to_fill) = cff2 * (dest_arr(dom_hi.x+1,j,k,icomp_calc)
                                 + Cx * dest_arr(dom_hi.x,j,k,icomp+icomp_to_fill)) * mask_arr(i,j,0);
-                    } else if (bcr.hi(0) == REMORABCType::orlanski_rad_nudge) {
+                    } else if (type == REMORABCType::orlanski_rad_nudge) {
                         Real grad_hi      = (calc_arr(dom_hi.x-mf_index_type[0]  ,j  ,k,icomp+icomp_to_fill_calc) - calc_arr(dom_hi.x-mf_index_type[0]  ,j-1,k,icomp+icomp_to_fill_calc));
                         Real grad_hi_ip1  = (calc_arr(dom_hi.x-mf_index_type[0]+1,j  ,k,icomp+icomp_to_fill_calc) - calc_arr(dom_hi.x-mf_index_type[0]+1,j-1,k,icomp+icomp_to_fill_calc));
                         Real grad_hi_jp1  = (calc_arr(dom_hi.x-mf_index_type[0]  ,j+1,k,icomp+icomp_to_fill_calc) - calc_arr(dom_hi.x-mf_index_type[0]  ,j  ,k,icomp+icomp_to_fill_calc));
@@ -337,25 +403,29 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         dest_arr(i,j,k,icomp+icomp_to_fill) = (cff * calc_arr(dom_hi.x+1-mf_index_type[0],j,k,icomp+icomp_to_fill_calc) + Cx * dest_arr(dom_hi.x-mf_index_type[0],j,k,icomp+icomp_to_fill)) * mask_arr(i,j,0) / (cff+Cx);
                         dest_arr(i,j,k,icomp+icomp_to_fill) = mask_arr(i,j,0) * (dest_arr(dom_hi.x+1-mf_index_type[0],j,k,icomp+icomp_to_fill) + tau * (bry_val - calc_arr(dom_hi.x+1-mf_index_type[0],j,k,icomp+icomp_to_fill_calc)));
                     }
+                    if (merged.value != 0) {
+                        ends_x.finish<0,-1>(dest_arr, icomp+icomp_to_fill, i,j,k);
+                    }
                     // A single thread owns the edge and its outward strip.
                     for (int g = i+1; g <= xhi.bigEnd(0); ++g) {
                         dest_arr(g,j,k,icomp+icomp_to_fill) = dest_arr(i,j,k,icomp+icomp_to_fill);
                     }
                 });
 
-            fill_opposing_edges(1,
+            fill_opposing_edges(1, finish_edges && open_y ? bcr.lo(1) : 0,
                 !ylo.isEmpty() && apply_south ? grow(ylo_edge,IntVect(-1,0,0)) : Box(),
                 !yhi.isEmpty() && apply_north ? grow(yhi_edge,IntVect(-1,0,0)) : Box(),
-                [=] AMREX_GPU_DEVICE (int i, int j, int k)
+                [=] AMREX_GPU_DEVICE (int i, int j, int k, auto merged)
                 {
+                    const int type = merged.value ? merged.value : bcr.lo(1);
                     Real bry_val = bdatylo(i,ubound(ylo).y,k,0);
-                    if (bcr.lo(1) == REMORABCType::clamped) {
+                    if (type == REMORABCType::clamped) {
                         // Land in the first interior cell leaves the boundary value as it is
                         const Real w = (mask_arr(i,j+1,0) == Real(0.0)) ? Real(0.0) : wy;
                         const Real val = (w == Real(0.0)) ? bry_val
                             : (Real(1.0) - w) * bry_val + w * dest_arr(i,j+1,k,icomp+icomp_to_fill);
                         dest_arr(i,j,k,icomp+icomp_to_fill) = val * mask_arr(i,j,0);
-                    } else if (bcr.lo(1) == REMORABCType::flather) {
+                    } else if (type == REMORABCType::flather) {
                         Real bry_val_zeta = bdatylo_zeta(i,ubound(ylo).y-1,k,0);
                         Real cff = one / (Real(0.5) * (h_arr(i,dom_lo.y-1,0) + zeta_arr(i,dom_lo.y-1,0,icomp_calc)
                                                      + h_arr(i,dom_lo.y,0) + zeta_arr(i,dom_lo.y,0,icomp_calc)));
@@ -363,7 +433,7 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         dest_arr(i,j,k,icomp+icomp_to_fill) = (bry_val
                                 - Ce * (Real(0.5) * (zeta_arr(i,dom_lo.y-1,0,icomp_calc) + zeta_arr(i,dom_lo.y,0,icomp_calc))
                                     - bry_val_zeta)) * mask_arr(i,j,0);
-                    } else if (bcr.lo(1) == REMORABCType::chapman) {
+                    } else if (type == REMORABCType::chapman) {
                         Real cff = dt_calc * Real(0.5) * (pn(i-mf_index_type[0],dom_lo.y,0) + pn(i,dom_lo.y,0));
                         Real cff1 = std::sqrt(l_g * Real(0.5) * (h_arr(i-mf_index_type[0],dom_lo.y,0) +
                                     zeta_arr(i-mf_index_type[0],dom_lo.y,0,icomp_calc) + h_arr(i,dom_lo.y,0)
@@ -372,7 +442,7 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         Real cff2 = one / (one + Ce);
                         dest_arr(i,j,k,icomp+icomp_to_fill) = cff2 * (dest_arr(i,dom_lo.y-1,k,icomp_calc)
                                 + Ce * dest_arr(i,dom_lo.y,k,icomp+icomp_to_fill)) * mask_arr(i,j,0);
-                    } else if (bcr.lo(1) == REMORABCType::orlanski_rad_nudge) {
+                    } else if (type == REMORABCType::orlanski_rad_nudge) {
                         Real grad_lo       = (calc_arr(i  ,dom_lo.y+mf_index_type[1],  k,icomp+icomp_to_fill_calc) - calc_arr(i-1,dom_lo.y+mf_index_type[1]  ,k,icomp+icomp_to_fill_calc));
                         Real grad_lo_jm1   = (calc_arr(i  ,dom_lo.y+mf_index_type[1]-1,k,icomp+icomp_to_fill_calc) - calc_arr(i-1,dom_lo.y+mf_index_type[1]-1,k,icomp+icomp_to_fill_calc));
                         Real grad_lo_ip1   = (calc_arr(i+1,dom_lo.y+mf_index_type[1]  ,k,icomp+icomp_to_fill_calc) - calc_arr(i  ,dom_lo.y+mf_index_type[1]  ,k,icomp+icomp_to_fill_calc));
@@ -401,21 +471,25 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         dest_arr(i,j,k,icomp+icomp_to_fill) = (cff * calc_arr(i,dom_lo.y-1+mf_index_type[1],k,icomp+icomp_to_fill_calc) + Ce * dest_arr(i,dom_lo.y+mf_index_type[1],k,icomp+icomp_to_fill)) / (cff+Ce);
                         dest_arr(i,j,k,icomp+icomp_to_fill) = mask_arr(i,j,0) * (dest_arr(i,dom_lo.y-1+mf_index_type[1],k,icomp+icomp_to_fill) + tau * (bry_val - calc_arr(i,dom_lo.y-1+mf_index_type[1],k,icomp+icomp_to_fill_calc)));
                     }
+                    if (merged.value != 0) {
+                        ends_y.finish<1,1>(dest_arr, icomp+icomp_to_fill, i,j,k);
+                    }
                     // A single thread owns the edge and its outward strip.
                     for (int g = ylo.smallEnd(1); g < j; ++g) {
                         dest_arr(i,g,k,icomp+icomp_to_fill) = dest_arr(i,j,k,icomp+icomp_to_fill);
                     }
                 },
-                [=] AMREX_GPU_DEVICE (int i, int j, int k)
+                [=] AMREX_GPU_DEVICE (int i, int j, int k, auto merged)
                 {
+                    const int type = merged.value ? merged.value : bcr.hi(1);
                     Real bry_val = bdatyhi(i,lbound(yhi).y,k,0);
-                    if (bcr.hi(1) == REMORABCType::clamped) {
+                    if (type == REMORABCType::clamped) {
                         // Land in the first interior cell leaves the boundary value as it is
                         const Real w = (mask_arr(i,j-1,0) == Real(0.0)) ? Real(0.0) : wy;
                         const Real val = (w == Real(0.0)) ? bry_val
                             : (Real(1.0) - w) * bry_val + w * dest_arr(i,j-1,k,icomp+icomp_to_fill);
                         dest_arr(i,j,k,icomp+icomp_to_fill) = val * mask_arr(i,j,0);
-                    } else if (bcr.hi(1) == REMORABCType::flather) {
+                    } else if (type == REMORABCType::flather) {
                         Real bry_val_zeta = bdatyhi_zeta(i,lbound(yhi).y,k,0);
                         Real cff = one / (Real(0.5) * (h_arr(i,dom_hi.y-1,0) + zeta_arr(i,dom_hi.y-1,0,icomp_calc)
                                                      + h_arr(i,dom_hi.y,0) + zeta_arr(i,dom_hi.y,0,icomp_calc)));
@@ -423,7 +497,7 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         dest_arr(i,j,k,icomp+icomp_to_fill) = (bry_val
                                 + Ce * (Real(0.5) * (zeta_arr(i,dom_hi.y-1,0,icomp_calc) + zeta_arr(i,dom_hi.y,0,icomp_calc))
                                     - bry_val_zeta)) * mask_arr(i,j,0);
-                    } else if (bcr.hi(1) == REMORABCType::chapman) {
+                    } else if (type == REMORABCType::chapman) {
                         Real cff = dt_calc * Real(0.5) * (pn(i-mf_index_type[0],dom_hi.y,0) + pn(i,dom_hi.y,0));
                         Real cff1 = std::sqrt(l_g * Real(0.5) * (h_arr(i-mf_index_type[0],dom_hi.y,0)
                                                           + zeta_arr(i-mf_index_type[0],dom_hi.y,0,icomp_calc) +
@@ -432,7 +506,7 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         Real cff2 = one / (one + Ce);
                         dest_arr(i,j,k,icomp+icomp_to_fill) = cff2 * (dest_arr(i,dom_hi.y+1,k,icomp_calc)
                                 + Ce * dest_arr(i,dom_hi.y,k,icomp+icomp_to_fill)) * mask_arr(i,j,0);
-                    } else if (bcr.hi(1) == REMORABCType::orlanski_rad_nudge) {
+                    } else if (type == REMORABCType::orlanski_rad_nudge) {
                         Real grad_hi      = calc_arr(i  ,dom_hi.y-mf_index_type[1]  ,k,icomp+icomp_to_fill_calc) - calc_arr(i-1,dom_hi.y-mf_index_type[1]  ,k,icomp+icomp_to_fill_calc);
                         Real grad_hi_jp1  = calc_arr(i  ,dom_hi.y-mf_index_type[1]+1,k,icomp+icomp_to_fill_calc) - calc_arr(i-1,dom_hi.y-mf_index_type[1]+1,k,icomp+icomp_to_fill_calc);
                         Real grad_hi_ip1  = calc_arr(i+1,dom_hi.y-mf_index_type[1]  ,k,icomp+icomp_to_fill_calc) - calc_arr(i  ,dom_hi.y-mf_index_type[1]  ,k,icomp+icomp_to_fill_calc);
@@ -461,11 +535,15 @@ REMORA::fill_from_bdyfiles (int lev, MultiFab& mf_to_fill, const MultiFab& mf_ma
                         dest_arr(i,j,k,icomp+icomp_to_fill) = (cff*calc_arr(i,dom_hi.y+1-mf_index_type[1],k,icomp+icomp_to_fill_calc) + Ce*dest_arr(i,dom_hi.y-mf_index_type[1],k,icomp+icomp_to_fill)) * mask_arr(i,j,0) / (cff+Ce);
                         dest_arr(i,j,k,icomp+icomp_to_fill) = mask_arr(i,j,0) * (dest_arr(i,dom_hi.y+1-mf_index_type[1],k,icomp+icomp_to_fill) + tau * (bry_val - calc_arr(i,dom_hi.y+1-mf_index_type[1],k,icomp+icomp_to_fill_calc)));
                     }
+                    if (merged.value != 0) {
+                        ends_y.finish<1,-1>(dest_arr, icomp+icomp_to_fill, i,j,k);
+                    }
                     // A single thread owns the edge and its outward strip.
                     for (int g = j+1; g <= yhi.bigEnd(1); ++g) {
                         dest_arr(i,g,k,icomp+icomp_to_fill) = dest_arr(i,j,k,icomp+icomp_to_fill);
                     }
                 });
+            if (finish_edges) { continue; }
             // Finish the corners after both adjacent sides and all their ghosts.
             remora_boundary::fill_corners(mf_to_fill.array(mfi,icomp+icomp_to_fill),
                 {(apply_west || apply_south) ? xlo_ylo : Box(),
