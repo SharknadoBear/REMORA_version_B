@@ -41,6 +41,15 @@ public:
 
     ~REMORAPhysBCFunct () {}
 
+#ifdef AMREX_USE_CUDA
+    /** \brief If eligible, apply the local barotropic conditions in one perimeter pass.
+     *  The caller must still apply the three file-driven conditions in order.
+     */
+    bool fill_barotropic_walls (amrex::MultiFab& u, amrex::MultiFab& v, amrex::MultiFab& z,
+                                const amrex::MultiFab& mu, const amrex::MultiFab& mv,
+                                const amrex::MultiFab& mr, int icomp) const;
+#endif
+
     /** \brief apply boundary condition to mf */
     void operator() (amrex::MultiFab& mf, const amrex::MultiFab& mask, int icomp, int ncomp, amrex::IntVect const& nghost,
                      amrex::Real time, int bccomp, int n_not_fill=0,

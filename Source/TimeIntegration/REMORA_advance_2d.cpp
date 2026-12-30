@@ -1541,19 +1541,36 @@ REMORA::advance_2d (int lev,
                                                     vec_zeta[lev]->nGrowVect()},
                                     Vector<Periodicity>{per, per, per});
             });
-            // Without boundary data from files, the conditions read and write only each
-            // box's own data
-            std::optional<BoxLocalLoops> bc_local;
-            if (!solverChoice.boundary_from_netcdf) { bc_local.emplace(); }
-            FillPatchBCs(lev, t_old[lev], *vec_ubar[lev], ubar_bc(), bdy_ubar(),
-                         knew, 1, 0, know, dt2d, ubar_know);
-            FillPatchBCs(lev, t_old[lev], *vec_vbar[lev], vbar_bc(), bdy_vbar(),
-                         knew, 1, 0, know, dt2d, vbar_know);
-            // zeta's corners are filled with the ubar/vbar exchange; nothing before it reads
-            // them or writes zeta
-            FillPatchBCs(lev, t_old[lev], *vec_zeta[lev], zeta_bc(), bdy_zeta(),
-                         knew, 1, 0, know, dt2d, zeta_know, false);
-            zeta_corners_pending = !Gpu::inStreamOrderedRegion() || per.isAnyPeriodic();
+#if defined(AMREX_USE_CUDA) && defined(REMORA_USE_NETCDF)
+            // The file fills read zeta at know and only their own field at
+            // knew. The three local fills can therefore all precede them.
+            if (Gpu::inLaunchRegion() && Gpu::inStreamOrderedRegion()
+                && solverChoice.boundary_from_netcdf && know != knew
+                && physbcs[lev]->fill_barotropic_walls(*vec_ubar[lev], *vec_vbar[lev],
+                    *vec_zeta[lev], *vec_msku[lev], *vec_mskv[lev], *vec_mskr[lev], knew)) {
+                fill_from_bdyfiles(lev, *vec_ubar[lev], *vec_msku[lev], t_old[lev],
+                                   ubar_bc(), bdy_ubar(), knew, know, ubar_know, dt2d);
+                fill_from_bdyfiles(lev, *vec_vbar[lev], *vec_mskv[lev], t_old[lev],
+                                   vbar_bc(), bdy_vbar(), knew, know, vbar_know, dt2d);
+                fill_from_bdyfiles(lev, *vec_zeta[lev], *vec_mskr[lev], t_old[lev],
+                                   zeta_bc(), bdy_zeta(), knew, know, zeta_know, dt2d);
+            } else
+#endif
+            {
+                // Without boundary data from files, the conditions read and write only each
+                // box's own data
+                std::optional<BoxLocalLoops> bc_local;
+                if (!solverChoice.boundary_from_netcdf) { bc_local.emplace(); }
+                FillPatchBCs(lev, t_old[lev], *vec_ubar[lev], ubar_bc(), bdy_ubar(),
+                             knew, 1, 0, know, dt2d, ubar_know);
+                FillPatchBCs(lev, t_old[lev], *vec_vbar[lev], vbar_bc(), bdy_vbar(),
+                             knew, 1, 0, know, dt2d, vbar_know);
+                // zeta's corners are filled with the ubar/vbar exchange; nothing before it reads
+                // them or writes zeta
+                FillPatchBCs(lev, t_old[lev], *vec_zeta[lev], zeta_bc(), bdy_zeta(),
+                             knew, 1, 0, know, dt2d, zeta_know, false);
+                zeta_corners_pending = !Gpu::inStreamOrderedRegion() || per.isAnyPeriodic();
+            }
         } else if (replay_cf_2d_fills(lev, t_old[lev], knew, know, dt2d,
                                       ubar_know, vbar_know, zeta_know, bands_filled,
                                       set_before_exchange ? std::function<void(bool)>(set_interface)
