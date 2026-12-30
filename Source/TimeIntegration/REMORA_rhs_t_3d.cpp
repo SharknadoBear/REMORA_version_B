@@ -51,9 +51,13 @@ REMORA::rhs_t_3d (int lev, const Box& bx,
     auto FX = fab.array(0);
     auto FE = fab.array(1);
     BL_PROFILE_VAR("REMORA::rhs_t_3d()::hadv",phadv);
+    remora_tracer::RefluxFaces reg;
+    if (fx_reg && !solverChoice.do_rivers) {
+        reg = {fx_reg, fy_reg, geom[lev].CellSize(0), geom[lev].CellSize(1)};
+    }
     remora_tracer::horizontal(bx, geom[lev].Domain(), geom[0].data(),
                               solverChoice.tracer_Hadv_scheme, nrhs, sstore,
-                              Huon, Hvom, msku, mskv, FX, FE);
+                              Huon, Hvom, msku, mskv, FX, FE, reg);
 
     bool do_rivers_cons = (river_source.size() > 0);
     if (solverChoice.do_rivers) {
@@ -88,7 +92,7 @@ REMORA::rhs_t_3d (int lev, const Box& bx,
     // the receiving cell's own area (pm*pn), and which cell receives the correction is only
     // known once it is applied, so reflux_to applies pm*pn there. A face average of pm*pn here
     // would be exact only where pm and pn are uniform.
-    if (fx_reg) {
+    if (fx_reg && solverChoice.do_rivers) {
         const Real dx0 = geom[lev].CellSize(0);
         const Real dx1 = geom[lev].CellSize(1);
         ParallelFor(surroundingNodes(bx,0), [=] AMREX_GPU_DEVICE (int i, int j, int k)
@@ -112,32 +116,36 @@ REMORA::rhs_t_3d (int lev, const Box& bx,
     //
 
     BL_PROFILE_VAR("REMORA::rhs_t_3d()::vadv",pvadv);
-    ParallelFor(surroundingNodes(bx,2), [=] AMREX_GPU_DEVICE (int i, int j, int k)
-    {
-        //-----------------------------------------------------------------------
-        //  Add in vertical advection.
-        //-----------------------------------------------------------------------
-
-        Real cff1=Real(0.5);
-        Real cff2=Real(7.0)/Real(12.0);
-        Real cff3=one/Real(12.0);
-
-        if (k>=2 && k<=N-1)
+    const bool direct_flux = remora_tracer::inline_vertical(N);
+    const remora_tracer::VerticalFlux vertical{sstore, W, N, 0};
+    if (!direct_flux) {
+        ParallelFor(surroundingNodes(bx,2), [=] AMREX_GPU_DEVICE (int i, int j, int k)
         {
-            FC(i,j,k)=( cff2*(sstore(i  ,j,k-1)+ sstore(i,j,k))
-                        -cff3*(sstore(i  ,j,k-2)+ sstore(i,j,k+1)) ) * ( W(i,j,k));
-        } else if (k==N+1) {
-            FC(i,j,N+1)=Real(0.0);
-        } else if (k==N) {
-            FC(i,j,N)=( cff2*sstore(i  ,j,N-1)+ cff1*sstore(i,j,N  )
-                         -cff3*sstore(i  ,j,N-2) ) * ( W(i  ,j,N));
-        } else if (k==1) {
-            FC(i,j,1)=( cff2*sstore(i  ,j,1)+ cff1*sstore(i,j,0)
-                       -cff3*sstore(i  ,j,2) ) * ( W(i  ,j,1));
-        } else if (k==0) {
-            FC(i,j,0) = Real(0.0);
-        }
-    });
+            //-----------------------------------------------------------------------
+            //  Add in vertical advection.
+            //-----------------------------------------------------------------------
+
+            Real cff1=Real(0.5);
+            Real cff2=Real(7.0)/Real(12.0);
+            Real cff3=one/Real(12.0);
+
+            if (k>=2 && k<=N-1)
+            {
+                FC(i,j,k)=( cff2*(sstore(i  ,j,k-1)+ sstore(i,j,k))
+                            -cff3*(sstore(i  ,j,k-2)+ sstore(i,j,k+1)) ) * ( W(i,j,k));
+            } else if (k==N+1) {
+                FC(i,j,N+1)=Real(0.0);
+            } else if (k==N) {
+                FC(i,j,N)=( cff2*sstore(i  ,j,N-1)+ cff1*sstore(i,j,N  )
+                             -cff3*sstore(i  ,j,N-2) ) * ( W(i  ,j,N));
+            } else if (k==1) {
+                FC(i,j,1)=( cff2*sstore(i  ,j,1)+ cff1*sstore(i,j,0)
+                           -cff3*sstore(i  ,j,2) ) * ( W(i  ,j,1));
+            } else if (k==0) {
+                FC(i,j,0) = Real(0.0);
+            }
+        });
+    }
 
     // Horizontal and then vertical advection of the tracer, in one pass
     ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k)
@@ -152,7 +160,7 @@ REMORA::rhs_t_3d (int lev, const Box& bx,
 
         const Real t_h = t(i,j,k,nnew) - cff3;
 
-        Real cff4=FC(i,j,k+1)-FC(i,j,k);
+        const Real cff4 = direct_flux ? vertical(i,j,k+1)-vertical(i,j,k) : FC(i,j,k+1)-FC(i,j,k);
 
         t(i,j,k,nnew) = (t_h-cff*cff4) / Hz(i,j,k);
     });

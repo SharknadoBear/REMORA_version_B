@@ -75,30 +75,34 @@ REMORA::prestep_t_advection (int lev, const Box& tbx,
         });
     }
 
-    Real c1=Real(0.5);
-    Real c2=Real(7.0)/Real(12.0);
-    Real c3=one/Real(12.0);
+    const bool direct_flux = remora_tracer::inline_vertical(N);
+    const remora_tracer::VerticalFlux vertical{tempold, W, N, nrhs};
+    if (!direct_flux) {
+        Real c1=Real(0.5);
+        Real c2=Real(7.0)/Real(12.0);
+        Real c3=one/Real(12.0);
 
-    //
-    // Vertical advective flux at the w-levels of the tile's columns: fourth-order in the
-    // interior, one-sided next to the bottom and the surface, and zero through them.
-    //
-    ParallelFor(surroundingNodes(tbx,2), [=] AMREX_GPU_DEVICE (int i, int j, int k)
-    {
-        if (k == 0 || k == N+1) {
-            FC(i,j,k) = Real(0.0);
-        } else if (k >= 2 && k <= N-1) {
-            FC(i,j,k)=( c2*(tempold(i  ,j,k-1,nrhs)+ tempold(i,j,k  ,nrhs))
-                             -c3*(tempold(i  ,j,k-2 ,nrhs)+ tempold(i,j,k+1,nrhs)) )*
-                                ( W(i,j,k));
-        } else if (k == 1) {
-            FC(i,j,  1) = ( c2*tempold(i,j,  1,nrhs)+ c1*tempold(i,j,0,nrhs)-c3*tempold(i,j,2,nrhs) )
-                        * W(i,j,1);
-        } else {
-            FC(i,j,N) = ( c2*tempold(i,j,N-1,nrhs)+ c1*tempold(i,j,N,nrhs)-c3*tempold(i,j,N-2,nrhs) )
-                      * W(i,j,N);
-        }
-    });
+        //
+        // Vertical advective flux at the w-levels of the tile's columns: fourth-order in the
+        // interior, one-sided next to the bottom and the surface, and zero through them.
+        //
+        ParallelFor(surroundingNodes(tbx,2), [=] AMREX_GPU_DEVICE (int i, int j, int k)
+        {
+            if (k == 0 || k == N+1) {
+                FC(i,j,k) = Real(0.0);
+            } else if (k >= 2 && k <= N-1) {
+                FC(i,j,k)=( c2*(tempold(i  ,j,k-1,nrhs)+ tempold(i,j,k  ,nrhs))
+                                 -c3*(tempold(i  ,j,k-2 ,nrhs)+ tempold(i,j,k+1,nrhs)) )*
+                                    ( W(i,j,k));
+            } else if (k == 1) {
+                FC(i,j,  1) = ( c2*tempold(i,j,  1,nrhs)+ c1*tempold(i,j,0,nrhs)-c3*tempold(i,j,2,nrhs) )
+                            * W(i,j,1);
+            } else {
+                FC(i,j,N) = ( c2*tempold(i,j,N-1,nrhs)+ c1*tempold(i,j,N,nrhs)-c3*tempold(i,j,N-2,nrhs) )
+                          * W(i,j,N);
+            }
+        });
+    }
 
     //Intermediate tracer at 3
     //
@@ -154,7 +158,7 @@ REMORA::prestep_t_advection (int lev, const Box& tbx,
 
         Real c_p = cff*pm(i,j,0)*pn(i,j,0);
 
-        Real c4 = FC(i,j,k+1)-FC(i,j,k);
+        const Real c4 = direct_flux ? vertical(i,j,k+1)-vertical(i,j,k) : FC(i,j,k+1)-FC(i,j,k);
 
         tempstore(i,j,k) = DC*(ts-c_p*c4);
     });

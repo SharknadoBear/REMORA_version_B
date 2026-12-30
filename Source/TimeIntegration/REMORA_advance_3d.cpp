@@ -406,8 +406,7 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
             fab_fx_reg.resize(surroundingNodes(bx,0), ncons, The_Async_Arena());
             fab_fy_reg.resize(surroundingNodes(bx,1), ncons, The_Async_Arena());
             fab_fz_reg.resize(surroundingNodes(bx,2), ncons, The_Async_Arena());
-            fab_fx_reg.template setVal<RunOn::Device>(zero);
-            fab_fy_reg.template setVal<RunOn::Device>(zero);
+            // rhs_t_3d writes every x and y face of each component below.
             // No refinement in the vertical, so nothing crosses a z interface.
             fab_fz_reg.template setVal<RunOn::Device>(zero);
         }
