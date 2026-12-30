@@ -5,7 +5,47 @@
 #include <AMReX_GpuDevice.H>
 #include <AMReX_Periodicity.H>
 
+#include <optional>
 #include <utility>
+
+#ifdef AMREX_USE_GPU
+/** \brief Batch local loops on an isolated, nonperiodic patch. All temporaries
+ *  must be stream-ordered or remain alive through finish(). Wait before any
+ *  host-side forcing update, communication or external physics callback.
+ */
+class OrderedPatchLoops
+{
+public:
+    OrderedPatchLoops (amrex::Long boxes, const amrex::Periodicity& per)
+        : eligible(boxes == 1 && !per.isAnyPeriodic() && amrex::Gpu::inLaunchRegion()
+                   && !amrex::Gpu::inNoSyncRegion()) {}
+
+    void start (bool local = true)
+    {
+        if (eligible && local && !ordered) {
+            amrex::Gpu::streamSynchronizeAll();
+            single.emplace();
+            ordered.emplace();
+        }
+    }
+
+    void finish ()
+    {
+        if (ordered) {
+            amrex::Gpu::streamSynchronize();
+            ordered.reset();
+            single.reset();
+        }
+    }
+
+    ~OrderedPatchLoops () { finish(); }
+
+private:
+    bool eligible;
+    std::optional<amrex::Gpu::SingleStreamRegion> single;
+    std::optional<amrex::Gpu::StreamOrderedRegion> ordered;
+};
+#endif
 
 /**
  * Scope for consecutive MFIter loops in which each box reads and writes only its own data,

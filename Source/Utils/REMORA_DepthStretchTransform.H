@@ -182,8 +182,7 @@ REMORA::stretch_transform (int lev)
             }
         });
 
-        Gpu::streamSynchronize();
-
+        // Both kernels execute on the same tile stream.
         amrex::ParallelFor(gbx3, [=] AMREX_GPU_DEVICE (int i, int j, int k)
         {
               Hz(i,j,k)=z_w(i,j,k+1)-z_w(i,j,k);
@@ -192,8 +191,11 @@ REMORA::stretch_transform (int lev)
     } // mfi
 
     // One exchange for all three, with their messages in flight together
-    amrex::FillBoundary(Vector<MultiFab*>{vec_z_w[lev].get(), vec_z_r[lev].get(),
-                                          vec_Hz[lev].get()}, geom[lev].periodicity());
+    const bool exchange = grids[lev].size() != 1 || geom[lev].isAnyPeriodic();
+    if (exchange) {
+        amrex::FillBoundary(Vector<MultiFab*>{vec_z_w[lev].get(), vec_z_r[lev].get(),
+                                              vec_Hz[lev].get()}, geom[lev].periodicity());
+    }
 
     // Define nodal z as average of z on w-faces
 #ifdef AMREX_USE_OMP
@@ -239,7 +241,7 @@ REMORA::stretch_transform (int lev)
 
     // Note that we do *not* want to do a multilevel fill here -- we have
     // already filled z_phys_nd on the grown boxes, but we enforce periodicity just in case
-    vec_z_phys_nd[lev]->FillBoundary(geom[lev].periodicity());
+    if (exchange) { vec_z_phys_nd[lev]->FillBoundary(geom[lev].periodicity()); }
 }
 /**
  * z_r and z_w for a level not yet created, on full-domain arrays, over every grow cell of

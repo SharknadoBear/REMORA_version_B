@@ -1,5 +1,6 @@
 #include <REMORA.H>
 #include <REMORA_BitwiseDiff.H>
+#include <REMORA_BoxLocalLoops.H>
 
 using namespace amrex;
 
@@ -199,6 +200,11 @@ REMORA::setup_step (int lev, Real time, Real dt_lev)
                                  (solverChoice.bulk_fluxes &&
                                   (!running_with_coupling_driver ||
                                    DriverUsesStateForcing(driver_atmos_forcing_mode)));
+
+#ifdef AMREX_USE_GPU
+    OrderedPatchLoops local(ba.size(), geom[lev].periodicity());
+    local.start(!solverChoice.bulk_fluxes);
+#endif
 
 #ifdef AMREX_USE_OMP
 #pragma omp parallel if (Gpu::notInLaunchRegion())
@@ -409,6 +415,9 @@ REMORA::setup_step (int lev, Real time, Real dt_lev)
             });
         }
     }
+#ifdef AMREX_USE_GPU
+    local.finish();
+#endif
     FillPatch(lev, time, *vec_bustr[lev].get(), GetVecOfPtrs(vec_bustr), u2d_simple_bc(), BdyVars::null,0,true,false);
     FillPatch(lev, time, *vec_bvstr[lev].get(), GetVecOfPtrs(vec_bvstr), v2d_simple_bc(), BdyVars::null,0,true,false);
 
@@ -424,6 +433,13 @@ REMORA::setup_step (int lev, Real time, Real dt_lev)
     // prestep computes W over whole columns of every valid cell and the first ghost ring,
     // so only the ghost cells need a value here
     MultiFab mf_W(convert(ba,IntVect(0,0,1)),dm,1,IntVect(NGROW+1,NGROW+1,0));
+#ifdef AMREX_USE_GPU
+    bool local_forcing = !solverChoice.vert_adv_implicit;
+#ifdef REMORA_USE_NETCDF
+    local_forcing = local_forcing && !solverChoice.do_rivers && !solverChoice.do_m3_clim_nudg;
+#endif
+    local.start(local_forcing);
+#endif
     mf_W.setBndry(zero);
 
 
@@ -439,7 +455,9 @@ REMORA::setup_step (int lev, Real time, Real dt_lev)
     }
 
     // We use FillBoundary not FillPatch here since mf_W is single-level scratch space
-    mf_W.FillBoundary(geom[lev].periodicity());
+    if (ba.size() != 1 || geom[lev].isAnyPeriodic()) {
+        mf_W.FillBoundary(geom[lev].periodicity());
+    }
     (*physbcs[lev])(mf_W,*mf_mskr.get(),0,1,mf_W.nGrowVect(),t_new[lev],zvel_bc());
 
 #ifdef REMORA_USE_NETCDF
@@ -597,6 +615,9 @@ REMORA::setup_step (int lev, Real time, Real dt_lev)
         uv3dmix(xbx, ybx, u, v, uold, vold, rufrc, rvfrc, visc2_p, visc2_r, Hz, pm, pn, metr, metp, mskp, nrhs, nnew, dt_lev);
     } // MFIter
 
+#ifdef AMREX_USE_GPU
+    local.finish();
+#endif
     int nnew = (iic +1)% 2;
     nstp = iic % 2;
     if (solverChoice.vert_mixing_type == VertMixingType::GLS) {

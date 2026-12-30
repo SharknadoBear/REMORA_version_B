@@ -1,4 +1,5 @@
 #include <REMORA.H>
+#include <REMORA_BoxLocalLoops.H>
 #include <AMReX_OpenMP.H>
 
 using namespace amrex;
@@ -70,14 +71,18 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
     const bool refluxing = do_reflux && finest_level > 0 &&
                            (solverChoice.coupling_type == CouplingType::two_way);
 
-    // Because zeta may have changed
-    stretch_transform(lev);
-
     const BoxArray&            ba = mf_cons.boxArray();
     const DistributionMapping& dm = mf_cons.DistributionMap();
 
     //Only used locally, probably should be rearranged into FArrayBox declaration
     MultiFab mf_DC (ba,dm,1,IntVect(NGROW,NGROW,NGROW-1)); //2d missing j coordinate
+
+#ifdef AMREX_USE_GPU
+    OrderedPatchLoops local(ba.size(), geom[lev].periodicity());
+    local.start();
+#endif
+    // Because zeta may have changed
+    stretch_transform(lev);
 
 #ifdef AMREX_USE_OMP
 #pragma omp parallel if (Gpu::notInLaunchRegion())
@@ -163,6 +168,9 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
     // Apply physical boundary conditions to u and v
     (*physbcs[lev])(mf_u,*mf_msku,0,1,mf_u.nGrowVect(),t_old[lev],xvel_bc(),0,*xvel_old[lev]);
     (*physbcs[lev])(mf_v,*mf_mskv,0,1,mf_v.nGrowVect(),t_old[lev],yvel_bc(),0,*yvel_old[lev]);
+#ifdef AMREX_USE_GPU
+    local.finish();
+#endif
 
 #ifdef REMORA_USE_NETCDF
         // Fill the data which is stored in the boundary data read from netcdf files
@@ -175,6 +183,10 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
     if (solverChoice.do_rivers) {
         river_source_transport->update_interpolated_to_time(model_time(t_old[lev]));
     }
+#endif
+    MultiFab mf_W(convert(ba,IntVect(0,0,1)),dm,1,IntVect(NGROW+1,NGROW+1,0));
+#ifdef AMREX_USE_GPU
+    local.start();
 #endif
 #ifdef AMREX_USE_OMP
 #pragma omp parallel if (Gpu::notInLaunchRegion())
@@ -246,7 +258,6 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
     // This should fill both temp and salt with temp/salt currently in cons_old
     // ************************************************************************
 
-    MultiFab mf_W(convert(ba,IntVect(0,0,1)),dm,1,IntVect(NGROW+1,NGROW+1,0));
     // compute_W fills whole columns of the valid region and the first ghost ring; keep the
     // rest of the ghost cells defined.
     mf_W.setBndry(zero);
@@ -278,6 +289,13 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
         compute_W(gbx1D, W, Huon, Hvom, z_w, h, N);
     }
 
+#ifdef AMREX_USE_GPU
+#ifdef REMORA_USE_PARTICLES
+    local.finish();
+#else
+    if (solverChoice.vert_mixing_type == VertMixingType::GLS || nbio != 0) { local.finish(); }
+#endif
+#endif
 #ifdef REMORA_USE_PARTICLES
     // The particles advect with this W at the end of the step (evolveTracers); nothing
     // between here and there changes it, the fluxes or z_w
@@ -439,9 +457,9 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
                     });
                 }
             }
-            // The flux FABs are temporaries scoped to this tile, so don't move on until the
-            // register has finished reading them. ERF does the same at its own CrseAdd.
-            Gpu::streamSynchronize();
+            // In an ordered region the flux FABs use The_Async_Arena on this same
+            // stream. The register finishes reading them before their storage is reused.
+            if (!Gpu::inStreamOrderedRegion()) { Gpu::streamSynchronize(); }
         }
     } // mfi
 
@@ -492,6 +510,9 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
                          mf_Akt->const_array(mfi,akt_comp(i_comp)),nnew,N,dt_lev);
         }
     } // MFiter
+#ifdef AMREX_USE_GPU
+    local.finish();
+#endif
     FillPatch(lev, t_old[lev], *cons_new[lev], cons_new, BCVars::cons_bc, BdyVars::t,0,true,false,0,0,dt_lev,*cons_old[lev]);
 
 #ifdef REMORA_USE_NETCDF
