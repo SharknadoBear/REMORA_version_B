@@ -71,6 +71,71 @@ void velocity_column (Box const& box, const Array4<Real>& phi, const Array4<Real
         }
     });
 }
+
+// The active tracers can have different mixing profiles in each column.
+// Compare every interface in FP64, including the sign of zero. Both sweeps
+// run in the same vertical order as vert_visc_3d.
+constexpr int tracer_column_layers = 12;
+
+void tracer_columns (Box const& box, Array4<Real> const& tracer, Array4<Real const> const& Hz,
+                     Array4<Real const> const& Akt, Real dt, int N)
+{
+    ParallelFor(makeSlab(box,2,0), [=] AMREX_GPU_DEVICE (int i, int j, int) {
+        constexpr int width = tracer_column_layers;
+        bool same = true;
+        AMREX_UNROLL_LOOP(13)
+        for (int k=0; k<=width; ++k) {
+            if (k <= N+1) {
+                same &= __double_as_longlong(Akt(i,j,k,Temp_comp)) ==
+                        __double_as_longlong(Akt(i,j,k,Salt_comp));
+            }
+        }
+
+        const auto sweep = [&] (auto count, int first) {
+            constexpr int nc = decltype(count)::value;
+            GpuArray<Real,width> cf;
+            GpuArray<Real,width*nc> dc;
+            Real prev_cf = zero;
+            GpuArray<Real,nc> prev_dc{};
+            AMREX_UNROLL_LOOP(11)
+            for (int k=1; k<width; ++k) {
+                if (k <= N) {
+                    const auto row = remora_column::factor(dt, one, Hz(i,j,k-1), Hz(i,j,k),
+                        Akt(i,j,k-1,first), Akt(i,j,k,first), Akt(i,j,k+1,first), prev_cf);
+                    prev_cf = cf[k] = row.cf;
+                    AMREX_UNROLL_LOOP(2)
+                    for (int n=0; n<nc; ++n) {
+                        const Real d = row.apply(one, tracer(i,j,k-1,n+first),
+                                                 tracer(i,j,k,n+first), prev_dc[n]);
+                        prev_dc[n] = dc[k*nc+n] = d;
+                    }
+                }
+            }
+            GpuArray<Real,nc> next_dc{};
+            AMREX_UNROLL_LOOP(12)
+            for (int k=width-1; k>=0; --k) {
+                if (k <= N) {
+                    const Real fac = dt * (one/Hz(i,j,k));
+                    AMREX_UNROLL_LOOP(2)
+                    for (int n=0; n<nc; ++n) {
+                        const Real d = k > 0 ? dc[k*nc+n] - cf[k]*next_dc[n] : zero;
+                        const Real top = next_dc[n]*Akt(i,j,k+1,first);
+                        const Real div = remora_column::divergence(top, d, Akt(i,j,k,first));
+                        tracer(i,j,k,n+first) += fac*div;
+                        next_dc[n] = d;
+                    }
+                }
+            }
+        };
+        if (same) {
+            sweep(std::integral_constant<int,2>{},Temp_comp);
+        } else {
+            sweep(std::integral_constant<int,1>{},Temp_comp);
+            sweep(std::integral_constant<int,1>{},Salt_comp);
+        }
+    });
+}
+
 } // namespace
 #endif
 
@@ -667,7 +732,17 @@ REMORA::advance_3d (int lev, MultiFab& mf_cons,
             }
         }
 
-        for (int i_comp=0; i_comp < ncons; i_comp++) {
+        int solved = 0;
+#ifdef AMREX_USE_CUDA
+        if (Gpu::inLaunchRegion() && std::is_same_v<Real,double> &&
+            ncons >= NAT && nnew == 0 && N >= 0 && N < tracer_column_layers &&
+            bx.smallEnd(2) == 0 && bx.bigEnd(2) == N) {
+            static_assert(Temp_comp == 0 && Salt_comp == 1 && NAT == 2);
+            tracer_columns(bx, mf_cons.array(mfi), Hz, mf_Akt->const_array(mfi), dt_lev, N);
+            solved = NAT;
+        }
+#endif
+        for (int i_comp=solved; i_comp < ncons; i_comp++) {
             vert_visc_3d(bx,0,0,mf_cons.array(mfi,i_comp),Hz,
                          mf_Akt->const_array(mfi,akt_comp(i_comp)),nnew,N,dt_lev);
         }
