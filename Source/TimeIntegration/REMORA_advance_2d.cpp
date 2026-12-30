@@ -271,7 +271,51 @@ void ParallelForXY (Box const& bx, Box const& by, F const& f)
 
 // In the tiled path the global scratch holds these coefficients after
 // the first predictor/corrector pair, until the next 3D advance.
-enum FastCoeff : int { viscosity_x_r, viscosity_y_r, viscosity_y_p, viscosity_x_p, coriolis_area, n_coeff };
+enum FastCoeff : int { viscosity_x_r, viscosity_y_r, viscosity_y_p, viscosity_x_p, coriolis_area,
+                       mask_word, n_coeff };
+
+#ifdef AMREX_USE_CUDA
+// Four mask planes share one scratch load in the double-precision tile.
+// Keep the sign, exponent and leading fraction bit of each value. Common
+// masks (including signed zeros, 1 and 2) are exact. Any remaining bits
+// select the original array instead. A fixed exponent makes the packed
+// scratch word a normal finite double, including in NaN-checking builds.
+struct TileMasks
+{
+    using Bits = unsigned long long;
+    static constexpr int width = 13;
+    static constexpr int shift = 64-width;
+    static constexpr Bits escape = (Bits(1)<<width)-1;
+    static constexpr Bits base = Bits(0x3ff)<<52;
+    enum Slot : int { rho, psi, u, v };
+
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    static Bits encode (Real x) noexcept
+    {
+        const auto bits = static_cast<Bits>(__double_as_longlong(x));
+        return (bits & ((Bits(1)<<shift)-1)) ? escape : bits>>shift;
+    }
+
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    static Real pack (Real r, Real p, Real x, Real y) noexcept
+    {
+        const Bits word = base | encode(r) | (encode(p)<<width)
+                        | (encode(x)<<(2*width)) | (encode(y)<<(3*width));
+        return __longlong_as_double(static_cast<long long>(word));
+    }
+
+    template <Slot S>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    static Real get (Real word, Array4<Real const> const& original, int i, int j) noexcept
+    {
+        const auto bits = static_cast<Bits>(__double_as_longlong(word));
+        const Bits code = (bits>>(width*S)) & escape;
+        if (code == escape) { return original(i,j,0); }
+        return __hiloint2double(static_cast<int>(code << (shift-32)), 0);
+    }
+};
+#endif
+
 /** Components of the barotropic scratch MultiFab (REMORA::vec_scratch_2d) */
 enum ScratchComp : int { Dnew_comp, zwrk_comp, gzeta_comp, gzeta2_comp, gzetaSA_comp,
                          rhs_ubar_comp, rhs_vbar_comp, n_scratch_comps };
@@ -318,8 +362,10 @@ struct FreeSurfaceAndFluxes : ScratchFields
 
     template <bool Tiled = false, class T1, class T2>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    void zeta_step (int i, int j, T1 sch, T2 store_direct, bool save = true) const noexcept
+    void zeta_step (int i, int j, T1 sch, T2 store_direct, bool save = true,
+                    Real tile_mask = one) const noexcept
     {
+        const Real mask = Tiled ? tile_mask : mskr(i,j,0);
         // The tile reads pm and pn for both velocity directions. Recreate
         // the three products in set_derived_metrics order from those values.
         const Real metric = Tiled ? pm(i,j,0)*pn(i,j,0) : pmn(i,j,0);
@@ -328,13 +374,13 @@ struct FreeSurfaceAndFluxes : ScratchFields
         if (sch.value == first_step) {
             rhs_zeta = (DUon(i,j,0)-DUon(i+1,j,0))+
                        (DVom(i,j,0)-DVom(i,j+1,0));
-            zeta_new = (zeta(i,j,0,kstp)+ metric*zcff1*rhs_zeta) * mskr(i,j,0);
+            zeta_new = (zeta(i,j,0,kstp)+ metric*zcff1*rhs_zeta) * mask;
             zw = Real(0.5)*(zeta(i,j,0,kstp)+zeta_new);
         } else if (sch.value == leapfrog) {
             rhs_zeta = (DUon(i,j,0)-DUon(i+1,j,0))+
                        (DVom(i,j,0)-DVom(i,j+1,0));
             zeta_new = (zeta(i,j,0,kstp)+
-                        metric*zcff1*rhs_zeta) * mskr(i,j,0);
+                        metric*zcff1*rhs_zeta) * mask;
             zw = zcff5*zeta(i,j,0,krhs)+
                  zcff4*(zeta(i,j,0,kstp)+zeta_new);
         } else {
@@ -344,7 +390,7 @@ struct FreeSurfaceAndFluxes : ScratchFields
                 metric*(cff+
                             zcff2*rzeta(i,j,0,kstp)-
                             zcff3*rzeta(i,j,0,ptsk));
-            zeta_new *= mskr(i,j,0);
+            zeta_new *= mask;
             // Keep the separate kernel's rounding of the second product.
             if constexpr (Tiled) {
                 zw = std::fma(zcff5, zeta_new, zcff4*zeta(i,j,0,krhs));
@@ -510,9 +556,10 @@ struct FreeSurfaceAndFluxes : ScratchFields
     // Both viscous fluxes at a psi point, on [lo:hi+1]^2, from one shared strain term
     template <bool Cached = false>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    void visc_psi (int i, int j, Array4<Real const> const& coeff = {}) const noexcept
+    void visc_psi (int i, int j, Array4<Real const> const& coeff = {},
+                   Real tile_mask = one) const noexcept
     {
-        const Real cff = mskp(i,j,0) * Real(0.125) *
+        const Real cff = (Cached ? tile_mask : mskp(i,j,0)) * Real(0.125) *
                     ((zeta(i-1,j  ,0,krhs)+h(i-1,j  ,0)) + (zeta(i,j  ,0,krhs)+h(i,j  ,0))+
                      (zeta(i-1,j-1,0,krhs)+h(i-1,j-1,0)) + (zeta(i,j-1,0,krhs)+h(i,j-1,0)))*
                     (metp(i,j,0,MetricP::pmon_p)*
@@ -659,8 +706,10 @@ struct MomentumStep : ScratchFields
     //
     template <bool Tiled = false, class T1, class T2>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    void step_u (int i, int j, Real rhs, T1 am3, T2 is_pred) const noexcept
+    void step_u (int i, int j, Real rhs, T1 am3, T2 is_pred,
+                 Real tile_mask = one) const noexcept
     {
+        const Real mask = Tiled ? tile_mask : msku(i,j,0);
         const Real cff = Tiled
             ? (pm(i,j,0)+pm(i-1,j,0))*(pn(i,j,0)+pn(i-1,j,0)) : pmn4_u(i,j,0);
         Real Dnew_avg=one/(Dnew(i,j,0)+Dnew(i-1,j,0));
@@ -669,14 +718,14 @@ struct MomentumStep : ScratchFields
             ubar(i,j,0,knew)=(ubar(i,j,0,kstp)*Dstp_sum+
                              cff*(mcff1*rhs+
                                   mcff2*rubar(i,j,0,kstp)-
-                                  mcff3*rubar(i,j,0,ptsk)))*Dnew_avg * msku(i,j,0);
+                                  mcff3*rubar(i,j,0,ptsk)))*Dnew_avg * mask;
         } else if constexpr (Tiled) {
             // The original predictor rounds the forcing product before the FMA.
             ubar(i,j,0,knew) = std::fma(ubar(i,j,0,kstp), Dstp_sum, cff*mcff1*rhs)
-                              * Dnew_avg * msku(i,j,0);
+                              * Dnew_avg * mask;
         } else {
             ubar(i,j,0,knew)=(ubar(i,j,0,kstp)*Dstp_sum+
-                              cff*mcff1*rhs)*Dnew_avg * msku(i,j,0);
+                              cff*mcff1*rhs)*Dnew_avg * mask;
         }
         if (is_pred.value) {
             rubar(i,j,0,krhs)=rhs;
@@ -685,8 +734,10 @@ struct MomentumStep : ScratchFields
 
     template <bool Tiled = false, class T1, class T2>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    void step_v (int i, int j, Real rhs, T1 am3, T2 is_pred) const noexcept
+    void step_v (int i, int j, Real rhs, T1 am3, T2 is_pred,
+                 Real tile_mask = one) const noexcept
     {
+        const Real mask = Tiled ? tile_mask : mskv(i,j,0);
         const Real cff = Tiled
             ? (pm(i,j,0)+pm(i,j-1,0))*(pn(i,j,0)+pn(i,j-1,0)) : pmn4_v(i,j,0);
         Real Dnew_avg=one/(Dnew(i,j,0)+Dnew(i,j-1,0));
@@ -695,13 +746,13 @@ struct MomentumStep : ScratchFields
             vbar(i,j,0,knew)=(vbar(i,j,0,kstp)*Dstp_sum+
                              cff*(mcff1*rhs+
                                   mcff2*rvbar(i,j,0,kstp)-
-                                  mcff3*rvbar(i,j,0,ptsk)))*Dnew_avg * mskv(i,j,0);
+                                  mcff3*rvbar(i,j,0,ptsk)))*Dnew_avg * mask;
         } else if constexpr (Tiled) {
             vbar(i,j,0,knew) = std::fma(vbar(i,j,0,kstp), Dstp_sum, cff*mcff1*rhs)
-                              * Dnew_avg * mskv(i,j,0);
+                              * Dnew_avg * mask;
         } else {
             vbar(i,j,0,knew)=(vbar(i,j,0,kstp)*Dstp_sum+
-                              cff*mcff1*rhs)*Dnew_avg * mskv(i,j,0);
+                              cff*mcff1*rhs)*Dnew_avg * mask;
         }
         if (is_pred.value) {
             rvbar(i,j,0,krhs)=rhs;
@@ -1277,12 +1328,17 @@ REMORA::advance_2d (int lev,
                 const auto out = mf.array(mfi);
                 const auto mr = fs.metr, mp = fs.metp;
                 const auto vr = fs.visc2_r, vp = fs.visc2_p, f = ms.fcor;
+                const auto r = fs.mskr, p = fs.mskp, u = ms.msku, v = ms.mskv;
                 ParallelFor(rbx, [=] AMREX_GPU_DEVICE (int i, int j, int)
                 {
                     const Real on = mr(i,j,0,MetricR::on_r);
                     const Real om = mr(i,j,0,MetricR::om_r);
                     out(i,j,0,viscosity_x_r) = on*on*vr(i,j,0);
                     out(i,j,0,viscosity_y_r) = om*om*vr(i,j,0);
+                    const bool interior = i >= lo.x && j >= lo.y;
+                    out(i,j,0,mask_word) = TileMasks::pack(r(i,j,0), interior ? p(i,j,0) : zero,
+                        interior && j <= hi.y ? u(i,j,0) : zero,
+                        interior && i <= hi.x ? v(i,j,0) : zero);
                     out(i,j,0,coriolis_area) = f(i,j,0)*mr(i,j,0,MetricR::omn);
                     if (i >= lo.x && j >= lo.y) {
                         const Real omp = mp(i,j,0,MetricP::om_p);
@@ -1310,10 +1366,13 @@ REMORA::advance_2d (int lev,
                 s.scr = Array4<Real>(temp, first, end, rhs_ubar_comp);
                 s.flx = Array4<Real>(temp + threads * rhs_ubar_comp, first, end, n_flux_comps);
                 constexpr std::integral_constant<int,1> on{};
+                Real masks = one;
                 if (i <= hi.x + 1 && j <= hi.y + 1) {
                     const bool save = (tx > 0 || i < lo.x) && tx < nx - 1
                                    && (ty > 0 || j < lo.y) && ty < ny - 1;
-                    s.zeta_step<true>(i, j, sch, on, save);
+                    masks = coeff(i,j,0,mask_word);
+                    s.zeta_step<true>(i, j, sch, on, save,
+                        TileMasks::get<TileMasks::rho>(masks, s.mskr, i, j));
                     if (j >= lo.y && j <= hi.y) { s.adv_u_rho(i, j, on); }
                     if (i >= lo.x && i <= hi.x) { s.adv_v_rho(i, j, on); }
                     s.visc_rho<true>(i, j, coeff);
@@ -1321,7 +1380,8 @@ REMORA::advance_2d (int lev,
                     if (i >= lo.x && j >= lo.y) {
                         s.adv_u_psi(i, j, on);
                         s.adv_v_psi(i, j, on);
-                        s.visc_psi<true>(i, j, coeff);
+                        s.visc_psi<true>(i, j, coeff,
+                            TileMasks::get<TileMasks::psi>(masks, s.mskp, i, j));
                     }
                 }
                 __syncthreads();
@@ -1334,12 +1394,14 @@ REMORA::advance_2d (int lev,
                     if (i <= hi.x+1 && j <= hi.y) {
                         Real rhs = m.rhs_u_more<true>(i, j, m.rhs_u_pgadv(i, j), on, on, coeff);
                         rhs += m.rufrc(i,j,0);
-                        m.step_u<true>(i, j, rhs, am3, is_pred);
+                        m.step_u<true>(i, j, rhs, am3, is_pred,
+                            TileMasks::get<TileMasks::u>(masks, m.msku, i, j));
                     }
                     if (i <= hi.x && j <= hi.y+1) {
                         Real rhs = m.rhs_v_more<true>(i, j, m.rhs_v_pgadv(i, j), on, on, coeff);
                         rhs += m.rvfrc(i,j,0);
-                        m.step_v<true>(i, j, rhs, am3, is_pred);
+                        m.step_v<true>(i, j, rhs, am3, is_pred,
+                            TileMasks::get<TileMasks::v>(masks, m.mskv, i, j));
                     }
                 }
             });
