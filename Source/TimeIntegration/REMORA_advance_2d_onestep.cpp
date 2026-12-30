@@ -7,9 +7,11 @@ using namespace amrex;
  * @param[in] dt_lev         baroclinic time step at level
  * @param[in] dtfast_lev     barotropic time step at level
  * @param[in] my_iif         current barotropic time step
- * @param[in] nfast_counter  how many bartropicc time steps to do per baroclinic step
+ * @param[in] nfast_counter  how many barotropic time steps to do per baroclinic step
+ * @param[in] first_replay first pair using combined boundary and transport launches, or -1
  */
-void REMORA::advance_2d_onestep (int lev, Real /*dt_lev*/, Real dtfast_lev, int my_iif, int nfast_counter)
+void REMORA::advance_2d_onestep (int lev, Real /*dt_lev*/, Real dtfast_lev, int my_iif,
+                                 int nfast_counter, int first_replay)
 {
     bool first_2d_step=(my_iif==0);
 
@@ -31,7 +33,7 @@ void REMORA::advance_2d_onestep (int lev, Real /*dt_lev*/, Real dtfast_lev, int 
                vec_visc2_p[lev].get(), vec_visc2_r[lev].get(),
                vec_mskr[lev].get(), vec_msku[lev].get(), vec_mskv[lev].get(),
                vec_mskp[lev].get(),
-               dtfast_lev, predictor_2d_step, first_2d_step, my_iif, next_indx1);
+               dtfast_lev, predictor_2d_step, first_2d_step, my_iif, next_indx1, first_replay);
 
     //Corrector. Skip it on last fast step
     predictor_2d_step=false;
@@ -54,6 +56,6 @@ void REMORA::advance_2d_onestep (int lev, Real /*dt_lev*/, Real dtfast_lev, int 
                    vec_visc2_p[lev].get(), vec_visc2_r[lev].get(),
                    vec_mskr[lev].get(), vec_msku[lev].get(), vec_mskv[lev].get(),
                    vec_mskp[lev].get(),
-                   dtfast_lev, predictor_2d_step, first_2d_step, my_iif, next_indx1);
+                   dtfast_lev, predictor_2d_step, first_2d_step, my_iif, next_indx1, first_replay);
     }
 }

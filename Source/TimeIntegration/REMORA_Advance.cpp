@@ -41,6 +41,7 @@ REMORA::Advance (int lev, Real time, Real dt_lev, int iteration, int ncycle)
     // How ubar and vbar were last filled before the fast steps is not tracked, so no time
     // level counts as exchanged after its boundary conditions (see advance_2d)
     reset_uvbar_exchanged(lev);
+    int first_replay = -1;
 #ifdef AMREX_USE_GPU
     // The first pair reads the boundary data at t_old and builds the interface
     // flux and ghost bands. A batched fill can populate all three time slots
@@ -95,9 +96,21 @@ REMORA::Advance (int lev, Real time, Real dt_lev, int iteration, int ncycle)
             Gpu::streamSynchronizeAll();
             single.emplace();
             ordered.emplace();
+#ifdef AMREX_USE_CUDA
+            // local_steps checked all three cached slots, the parent's
+            // registered flux and the absence of any intervening exchange,
+            // nudging, river or physical boundary writes on this patch.
+            // Width zero sets exactly the exterior normal faces.
+            if (lev > 0 && cf_set_width == 0 && cf_fill_all_kcomp && cf_print_iface < 0
+                && vec_ubar[lev]->nGrowVect() == IntVect(NGROW,NGROW,0)
+                && vec_vbar[lev]->nGrowVect() == IntVect(NGROW,NGROW,0)
+                && vec_zeta[lev]->nGrowVect() == IntVect(NGROW+1,NGROW+1,0)) {
+                first_replay = my_iif;
+            }
+#endif
         }
 #endif
-        advance_2d_onestep(lev, dt_lev, dtfast_lev, my_iif, nfast_counter);
+        advance_2d_onestep(lev, dt_lev, dtfast_lev, my_iif, nfast_counter, first_replay);
     }
 #ifdef AMREX_USE_GPU
     if (ordered) {

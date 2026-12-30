@@ -1034,8 +1034,10 @@ public:
     /** \brief 3D advance on a single level; skip_wvel leaves this step's w stale */
     void advance_3d_ml (int lev, amrex::Real dt_lev, bool skip_wvel);
 
-    /** \brief 2D advance, one predictor/corrector step */
-    void advance_2d_onestep (int lev, amrex::Real dt_lev, amrex::Real dtfast_lev, int my_iif, int nfast_counter);
+    /** \brief One fast pair. first_replay is the first pair with cached fills deferred
+     *  to the next transport launch on a single CUDA patch, or -1 for ordinary fills. */
+    void advance_2d_onestep (int lev, amrex::Real dt_lev, amrex::Real dtfast_lev, int my_iif,
+                             int nfast_counter, int first_replay = -1);
 
     /** \brief Perform a 2D predictor (predictor_2d_step=True) or corrector (predictor_2d_step=False) step */
     void advance_2d (int lev,
@@ -1069,7 +1071,7 @@ public:
                      amrex::Real dtfast_lev,
                      bool predictor_2d_step,
                      bool first_2d_step, int my_iif,
-                     int & next_indx1);
+                     int & next_indx1, int first_replay = -1);
 
     /** \brief Advance the 3D variables */
     void advance_3d (int lev,

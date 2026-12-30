@@ -1,6 +1,7 @@
 #include <REMORA.H>
 #include <REMORA_BoxLocalLoops.H>
 #include <REMORA_MaskPoints.H>
+#include <REMORA_InterfaceVelocity.H>
 
 #include <cmath>
 #include <optional>
@@ -138,6 +139,111 @@ void accumulate_flux_avg (int i, int j, Real D, Array4<Real> const& avg1,
         avg2(i,j,0)=avg2(i,j,0)+cff2_wt*D;
     }
 }
+
+#ifdef AMREX_USE_CUDA
+// A single interior patch with zero set width has two strips of valid
+// normal faces and an exterior ghost band for each field. Rebuild these
+// values while forming the mass fluxes for the next stage. Each point
+// has one writer. A neighbouring thread needing a filled ghost surface
+// reads the cache, never the live slot being written.
+struct TransportReplay
+{
+    struct Field
+    {
+        Array4<Real> dst;
+        Array4<Real const> src;
+        Array4<int const> filled;
+
+        AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+        Real ghost (int i, int j, int slot) const noexcept
+        {
+            return filled(i,j,0) ? src(i,j,0,slot) : dst(i,j,0,slot);
+        }
+
+        AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+        Real restore (int i, int j, int slot) const noexcept
+        {
+            const bool write_slot = filled(i,j,0);
+            const Real v = ghost(i,j,slot);
+            for (int n = 0; n < 3; ++n) {
+                if (write_slot || n != slot) { dst(i,j,0,n) = v; }
+            }
+            return v;
+        }
+    };
+
+    struct Face
+    {
+        Field vel;
+        Array4<Real const> saved, flux, mask, length;
+        Array4<Real> transport, avg1, avg2;
+    };
+
+    Field z;
+    Array4<Real const> h;
+    Array4<Real> zavg;
+    Face u, v;
+    Dim3 lo, hi;
+    int know, slot;
+    Real wt1, wt2;
+
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    bool valid (int i, int j) const noexcept
+    {
+        return i >= lo.x && i <= hi.x && j >= lo.y && j <= hi.y;
+    }
+
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    Real surface (int i, int j, int n) const noexcept
+    {
+        return valid(i,j) ? z.dst(i,j,0,n) : z.ghost(i,j,slot);
+    }
+
+    template <int Dir, int Mode>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    void face (int i, int j, Real d, Face const& a) const noexcept
+    {
+        constexpr int dx = Dir == 0;
+        constexpr int dy = Dir == 1;
+        const int x = i-dx;
+        const int y = j-dy;
+        const bool plus = valid(i,j);
+        const bool minus = valid(x,y);
+        Real velocity;
+        if (plus && minus) {
+            velocity = a.vel.dst(i,j,0,slot);
+        } else if (plus || minus) {
+            // FillSetKept restores all three levels. Only the new one is
+            // overwritten by the parent's transport if depth is positive.
+            velocity = a.saved(i,j,0,slot);
+            remora_boundary::apply_transport(velocity, a.flux, a.mask, i, j,
+                h(x,y,0), surface(x,y,know), h(i,j,0), surface(i,j,know));
+            for (int n = 0; n < 3; ++n) {
+                a.vel.dst(i,j,0,n) = n == slot ? velocity : a.saved(i,j,0,n);
+            }
+        } else {
+            velocity = a.vel.restore(i,j,slot);
+        }
+        const Real scale = Real(0.5)*a.length(i,j,0)*(d+(surface(x,y,slot)+h(x,y,0)));
+        const Real q = velocity*scale;
+        a.transport(i,j,0) = q;
+        accumulate_flux_avg<Mode>(i,j,q,a.avg1,a.avg2,wt1,wt2);
+    }
+
+    template <int Mode>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    void run (int i, int j) const noexcept
+    {
+        const Real eta = valid(i,j) ? z.dst(i,j,0,slot) : z.restore(i,j,slot);
+        if constexpr (Mode == avg_pred) { zavg(i,j,0) += wt1*eta; }
+        if (i < lo.x-NGROW || j < lo.y-NGROW) { return; }
+        if (i > hi.x+NGROW && j > hi.y+NGROW) { return; }
+        const Real d = eta+h(i,j,0);
+        if (j <= hi.y+NGROW) { face<0,Mode>(i,j,d,u); }
+        if (i <= hi.x+NGROW) { face<1,Mode>(i,j,d,v); }
+    }
+};
+#endif
 
 /** \brief f(i,j,k,dir) on the x-faces bx (dir 0) and the y-faces by (dir 1), with dir a
  *         std::integral_constant. On GPU one kernel over the boxes' bounding box covers both,
@@ -663,7 +769,8 @@ REMORA::uvbar_bcs_fill_ghost_faces () const
  * @param[in   ] predictor_2d_step Is this a predictor step?
  * @param[in   ] first_2d_step Is this the first barotropic step?
  * @param[in   ] my_iif     Which barotropic predictor-corrector pair?
- * @param[inout] next_indx1 Cached index for
+ * @param[inout] next_indx1 Cached time index for the corrector
+ * @param[in   ] first_replay First pair deferring its interface fill, or -1
  */
 
 void
@@ -698,7 +805,7 @@ REMORA::advance_2d (int lev,
                    Real dtfast_lev,
                    bool predictor_2d_step,
                    bool first_2d_step, int my_iif,
-                   int & next_indx1)
+                   int & next_indx1, int first_replay)
 {
     BL_PROFILE("REMORA::advance_2d()");
     int iic = istep[lev];
@@ -799,6 +906,39 @@ REMORA::advance_2d (int lev,
         Array4<Real> const& DV_avg1 = mf_DV_avg1->array(mfi);
         Array4<Real> const& DV_avg2 = mf_DV_avg2->array(mfi);
         Array4<Real> const& Zt_avg1 = mf_Zt_avg1->array(mfi);
+#ifdef AMREX_USE_CUDA
+        if (first_replay >= 0 && (!predictor_2d_step || my_iif > first_replay)) {
+            // The first predictor uses the completed unbatched fill. Here
+            // krhs is the previous stage's knew, including for the final
+            // averaging-only predictor. Its know was the predictor's krhs
+            // (current corrector's kstp) or the other leapfrog slot.
+            AMREX_ALWAYS_ASSERT(!exchange_flux && Gpu::inStreamOrderedRegion() && lev > 0);
+            const int know = predictor_2d_step ? 1-krhs : kstp;
+            const auto& cache = cf_2d_cache[lev];
+            const auto& flux = cf_iface_flux[lev];
+            const auto field = [&] (MultiFab& dst, int slot) {
+                return TransportReplay::Field{dst.array(mfi), cache[slot].vals->const_array(mfi),
+                                               cache[slot].mask->const_array(mfi)};
+            };
+            const Box valid = makeSlab(mfi.tilebox(),2,0);
+            const TransportReplay op{
+                field(*mf_zeta,2), h, Zt_avg1,
+                {field(*mf_ubar,0), FPr_ubar[lev-1].KeptFaces().second.const_array(mfi),
+                 flux.u->const_array(mfi), mf_msku->const_array(mfi), on_u, DUon, DU_avg1, DU_avg2},
+                {field(*mf_vbar,1), FPr_vbar[lev-1].KeptFaces().second.const_array(mfi),
+                 flux.v->const_array(mfi), mf_mskv->const_array(mfi), om_v, DVom, DV_avg1, DV_avg2},
+                amrex::lbound(valid), amrex::ubound(valid), know, krhs, cff1_wt1, cff2_wt};
+            const Box outer = grow(valid,IntVect(NGROW+1,NGROW+1,0));
+            if (predictor_2d_step) {
+                ParallelFor(outer, [=] AMREX_GPU_DEVICE (int i,int j,int) { op.run<avg_pred>(i,j); });
+            } else {
+                ParallelFor(outer, [=] AMREX_GPU_DEVICE (int i,int j,int) { op.run<avg_corr>(i,j); });
+            }
+            continue;
+        }
+#else
+        amrex::ignore_unused(first_replay);
+#endif
 
         // Empty unless this is a predictor step
         const Box zbx = predictor_2d_step
@@ -1453,6 +1593,14 @@ REMORA::advance_2d (int lev,
     BL_PROFILE_VAR("REMORA::advance_2d()::fill",pfill);
     box_local.reset();
 
+#ifdef AMREX_USE_CUDA
+    // Every non-auxiliary stage has a following transport launch, even
+    // the last corrector. Nothing else reads the patch between stages.
+    if (first_replay >= 0 && my_iif < nfast) {
+        uvbar_exchanged_after_bcs[lev][knew] = 1;
+        return;
+    }
+#endif
     // Don't do the FillPatch or rivers at the last truncated predictor step.
     // We may need to move the zeta FillPatch further up
     if (my_iif<nfast) {
