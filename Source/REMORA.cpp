@@ -17,6 +17,7 @@
 
 #include <limits>
 #include <optional>
+#include <type_traits>
 
 using namespace amrex;
 
@@ -3581,11 +3582,36 @@ REMORA::update_avgdown_masks (int crse_lev)
     vec_mskv_crse_on_fine[crse_lev]->ParallelCopy(*vec_mskv[crse_lev], 0, 0, 1);
 }
 
-/**
- * @param[in   ] crse_lev  level to average down to
- */
-
 namespace {
+/** Mean and wet count of the normal stencil in ROMS fine2coarse.
+ *  The mask weights the velocity as stored. A mask above one still
+ *  contributes one face to the wet count.
+ *
+ *  @param[in   ] a              fine velocity
+ *  @param[in   ] m              fine mask
+ *  @param[in   ] i,j,k,n        face indices and velocity component
+ *  @param[in   ] di,dj          unit offset along the normal
+ *  @param[in   ] half           stencil radius
+ *  @param[out  ] count          wet face count
+ */
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+Real normal_face_mean (Array4<Real const> const& a, Array4<Real const> const& m,
+                       int i, int j, int k, int n, int di, int dj, int half,
+                       Real& count) noexcept
+{
+    Real sum = Real(0.0);
+    count = Real(0.0);
+    for (int t = -half; t <= half; ++t) {
+        const int ii = i + t*di, jj = j + t*dj;
+        const Real mask = m(ii,jj,0);
+        sum += a(ii,jj,k,n) * mask;
+        count += amrex::min(Real(1.0), mask);
+    }
+    // Keep the division finite even when the all-land branch is evaluated.
+    const Real mean = sum / amrex::max(count, std::numeric_limits<Real>::min());
+    return (count > Real(0.0)) ? mean : a(i,j,k,n);
+}
+
 /** \brief Replace each face by the mean of the wet faces among itself and its half
  *         neighbours on either side along dir, and give it a weight: their number over
  *         2*half+1.
@@ -3631,17 +3657,8 @@ void smooth_faces_along (const amrex::MultiFab& src, amrex::MultiFab& dst, amrex
         amrex::ParallelFor(bx, ncomp,
         [=] AMREX_GPU_DEVICE (int i, int j, int k, int n)
         {
-            amrex::Real sum = amrex::Real(0.0), cnt = amrex::Real(0.0);
-            for (int t = -half; t <= half; ++t) {
-                const int ii = i + t*di, jj = j + t*dj;
-                const amrex::Real w = amrex::min(amrex::Real(1.0), m(ii,jj,0));
-                sum += o(ii,jj,k,n) * m(ii,jj,0);
-                cnt += w;
-            }
-            // The floor keeps the division finite on the all-land branch, which optimized
-            // GCC builds evaluate too; a nonzero count is never below it.
-            const amrex::Real mean = sum / amrex::max(cnt, std::numeric_limits<amrex::Real>::min());
-            a(i,j,k,n) = (cnt > amrex::Real(0.0)) ? mean : o(i,j,k,n);
+            amrex::Real count;
+            a(i,j,k,n) = normal_face_mean(o,m,i,j,k,n,di,dj,half,count);
         });
     }
 }
@@ -3683,8 +3700,84 @@ void smoothed_faces (const amrex::MultiFab& fine, amrex::MultiFab& sm, amrex::Mu
         smooth_faces_along(tmp, sm, wgt, msk, dir, ncomp, half);
     }
 }
+
+#ifdef AMREX_USE_CUDA
+/** Average the interior faces of one aligned patch as in ROMS fine2coarse.
+ *
+ *  @param[inout] coarse         parent velocity
+ *  @param[in   ] fine           child velocity
+ *  @param[in   ] mask, cmask    fine and coarse face masks
+ *  @param[in   ] ratio          refinement ratio, with no vertical refinement
+ *  @param[in   ] ncomp          components to return to the parent
+ */
+template <int Dir>
+void
+restrict_inner_faces (MultiFab& coarse, const MultiFab& fine, const MultiFab& mask,
+                      const MultiFab& cmask, const IntVect& ratio, int ncomp)
+{
+    BL_PROFILE("restrict_inner_faces()");
+    // Only faces between two covered cells survive restore_perimeter_faces.
+    Box bx = amrex::coarsen(fine.boxArray()[0], ratio);
+    bx.grow(Dir, -1);
+    if (!bx.ok()) { return; }
+
+    const auto dst = coarse.array(0);
+    const auto src = fine.const_array(0);
+    const auto fm = mask.const_array(0);
+    const auto cm = cmask.const_array(0);
+    const int half = amrex::max(1, (ratio[Dir]-1)/2);
+    const Real width = Real(2*half+1);
+    ParallelFor(bx, ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) noexcept
+    {
+        // Interleave the normal and tangential passes without cancelling
+        // either division. Preserve the summation order of avgdown_faces_masked.
+        Real num = Real(0.0), den = Real(0.0);
+        for (int p = 0; p < ratio[1-Dir]; ++p) {
+            const int x = i*ratio[0] + Dir*p;
+            const int y = j*ratio[1] + (1-Dir)*p;
+            Real count;
+            const Real mean = normal_face_mean(src,fm,x,y,k,n,1-Dir,Dir,half,count);
+            const Real weight = amrex::min(Real(1.0), count/width);
+            num += mean * weight;
+            den += weight;
+        }
+        dst(i,j,k,n) = (den > Real(0.0)) ? num * (Real(1.0)/den) * cm(i,j,0) : Real(0.0);
+    });
+}
+
+/** Apply the masked averages of fine2coarse directly to a single parent box.
+ *
+ *  @param[inout] coarse         parent field
+ *  @param[in   ] fine           child field
+ *  @param[in   ] mask, cmask    fine and coarse rho masks
+ *  @param[in   ] ratio          refinement ratio
+ *  @param[in   ] zface          true for vertical velocity
+ */
+void
+restrict_patch (MultiFab& coarse, const MultiFab& fine, const MultiFab& mask,
+                const MultiFab& cmask, const IntVect& ratio, bool zface)
+{
+    BL_PROFILE("restrict_patch()");
+    const Box bx = amrex::coarsen(fine.boxArray()[0], ratio);
+    const auto dst = coarse.array(0);
+    const auto src = fine.const_array(0);
+    const auto fm = mask.const_array(0);
+    const auto cm = cmask.const_array(0);
+    ParallelFor(bx, coarse.nComp(), [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) noexcept
+    {
+        if (zface) {
+            REMORAMaskedAvgDown::avgdown_faces_masked(i,j,k,n,dst,src,fm,cm,0,0,ratio,2);
+        } else {
+            REMORAMaskedAvgDown::avgdown_masked(i,j,k,n,dst,src,fm,cm,0,0,ratio);
+        }
+    });
+}
+#endif
 } // namespace
 
+/** Return fine-level fields to their parent after subcycling.
+ *  @param[in   ] crse_lev  level to average down to
+ */
 void
 REMORA::AverageDownTo (int crse_lev)
 {
@@ -3698,6 +3791,44 @@ REMORA::AverageDownTo (int crse_lev)
     const MultiFab& cmskr = *vec_mskr_crse_on_fine[crse_lev];
     const MultiFab& cmsku = *vec_msku_crse_on_fine[crse_lev];
     const MultiFab& cmskv = *vec_mskv_crse_on_fine[crse_lev];
+
+#ifdef AMREX_USE_CUDA
+    // All destinations live on this rank and no periodic image or other
+    // box can read a second copy. Covered cells form one rectangle. Every
+    // interior normal stencil fits inside it, including the ratio-two case.
+    const IntVect ratio = refRatio(crse_lev);
+    if (Gpu::inLaunchRegion() && !Gpu::inNoSyncRegion() && std::is_same_v<Real, double> &&
+        ParallelDescriptor::NProcs() == 1 && flev == finest_level &&
+        grids[flev].size() == 1 && grids[crse_lev].size() == 1 &&
+        !geom[crse_lev].isAnyPeriodic() && !geom[flev].isAnyPeriodic() &&
+        cf_avgdown_stencil && cf_avgdown_perimeter && cf_avgdown_bar &&
+        !cf_avgdown_bar_transport && !cf_avgdown_volume_weighted && !cf_fill_vel_after &&
+        !check_cf_metrics_flag && !check_cf_avgdown_flag &&
+        ratio[0] >= 2 && ratio[1] >= 2 && ratio[2] == 1 &&
+        grids[flev][0].smallEnd(2) == 0 && cf_2d_interior(flev) &&
+        amrex::refine(amrex::coarsen(grids[flev][0], ratio), ratio) == grids[flev][0] &&
+        grids[crse_lev][0].contains(amrex::coarsen(grids[flev][0], ratio))) {
+        Gpu::streamSynchronizeAll();
+        restrict_patch(*cons_new[crse_lev], *cons_new[flev],
+                       *vec_mskr[flev], cmskr, ratio, false);
+        restrict_patch(*vec_Zt_avg1[crse_lev], *vec_Zt_avg1[flev],
+                       *vec_mskr[flev], cmskr, ratio, false);
+        restrict_inner_faces<0>(*xvel_new[crse_lev], *xvel_new[flev],
+                                *vec_msku[flev], cmsku, ratio, 1);
+        restrict_inner_faces<1>(*yvel_new[crse_lev], *yvel_new[flev],
+                                *vec_mskv[flev], cmskv, ratio, 1);
+        restrict_patch(*zvel_new[crse_lev], *zvel_new[flev],
+                       *vec_mskr[flev], cmskr, ratio, true);
+        restrict_inner_faces<0>(*vec_ubar[crse_lev], *vec_ubar[flev],
+                                *vec_msku[flev], cmsku, ratio, 2);
+        restrict_inner_faces<1>(*vec_vbar[crse_lev], *vec_vbar[flev],
+                                *vec_mskv[flev], cmskv, ratio, 2);
+        Gpu::streamSynchronize();
+        // No other box or periodic image can receive either barotropic field.
+        stretch_transform(crse_lev);
+        return;
+    }
+#endif
 
     // Which mask goes with which field follows the ROMS fine2coarse call sites: rmask for the
     // free surface and the tracers, umask and vmask for the momenta.
