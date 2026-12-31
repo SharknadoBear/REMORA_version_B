@@ -906,7 +906,13 @@ void REMORA::init_stuff (int lev, const BoxArray& ba, const DistributionMapping&
     // Scratch of advance_2d, rewritten on every fast step
     vec_DUon[lev].reset(new MultiFab(convert(ba2d,IntVect(1,0,0)),dm,1,IntVect(NGROW,NGROW,0)));
     vec_DVom[lev].reset(new MultiFab(convert(ba2d,IntVect(0,1,0)),dm,1,IntVect(NGROW,NGROW,0)));
-    vec_scratch_2d[lev].reset(new MultiFab(ba2d,dm,n_scratch_2d,IntVect(NGROW+1,NGROW+1,0)));
+#ifdef AMREX_USE_CUDA
+    // The fine level alternates DUon and DVom with two disjoint planes.
+    const int extra = lev > 0 ? 1 : 0;
+#else
+    constexpr int extra = 0;
+#endif
+    vec_scratch_2d[lev].reset(new MultiFab(ba2d,dm,n_scratch_2d+extra,IntVect(NGROW+1,NGROW+1,0)));
 
     //2d DU: sum(height[incl free surface?] * u)
     vec_DU_avg1[lev].reset(new MultiFab(convert(ba2d,IntVect(1,0,0)),dm,1,IntVect(NGROW,NGROW,0)));

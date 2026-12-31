@@ -243,7 +243,129 @@ struct TransportReplay
         if (i <= hi.x+NGROW) { face<1,Mode>(i,j,d,v); }
     }
 };
+
+// Cells outside an isolated level see the same parent fields at every
+// replay of a time slot. Their face fluxes have two exterior endpoints.
+// Only interface faces still need the instantaneous valid surface.
+struct ChildTransport
+{
+    struct Side
+    {
+        Array4<Real const> ghost, saved, flux, mask, length;
+        Array4<Real> dst, avg1, avg2, live;
+    };
+    Side u, v;
+    Array4<Real const> parent_zeta, h;
+    Array4<Real> avg, zeta;
+    Dim3 lo, hi;
+    Real w1, w2;
+
+    /** Accumulate a face transport with the weights of its consuming stage. */
+    template <int mode>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    void add (Side const& a, int i, int j, Real depth, Real speed) const noexcept
+    {
+        const Real value = speed * (Real(0.5)*a.length(i,j,0)*depth);
+        a.dst(i,j,0) = value;
+        accumulate_flux_avg<mode>(i,j,value,a.avg1,a.avg2,w1,w2);
+    }
+
+    /** Fill the outer rows, then the side columns excluding the four corners. */
+    template <int mode, int slot>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    void exterior (int p) const noexcept
+    {
+        constexpr int g = NGROW+1;
+        const int nx = hi.x-lo.x+1;
+        const int ny = hi.y-lo.y+1;
+        const int width = nx+2*g;
+        int i, j;
+        if (p < width*2*g) {
+            const int r = p / width;
+            i = lo.x-g + p%width;
+            j = lo.y-g + r + (r>=g ? ny : 0);
+        } else {
+            p -= width*2*g;
+            if (p >= ny*2*g) { return; }
+            const int c = p%(2*g);
+            i = lo.x-g + c + (c>=g ? nx : 0);
+            j = lo.y + p/(2*g);
+        }
+        const Real z = parent_zeta(i,j,0,slot);
+        zeta(i,j,0,slot) = z;
+        if constexpr (mode == avg_pred) { avg(i,j,0) += w1*z; }
+        const Real d = z+h(i,j,0);
+        if (i < lo.x-NGROW || j < lo.y-NGROW) { return; }
+        if (j <= hi.y+NGROW && (i != hi.x+1 || j < lo.y || j > hi.y)) {
+            const Real speed = u.ghost(i,j,0,slot);
+            u.live(i,j,0,slot) = speed;
+            add<mode>(u,i,j,d+(parent_zeta(i-1,j,0,slot)+h(i-1,j,0)),speed);
+        }
+        if (i <= hi.x+NGROW && (j != hi.y+1 || i < lo.x || i > hi.x)) {
+            const Real speed = v.ghost(i,j,0,slot);
+            v.live(i,j,0,slot) = speed;
+            add<mode>(v,i,j,d+(parent_zeta(i,j-1,0,slot)+h(i,j-1,0)),speed);
+        }
+    }
+    /** Compute one valid face transport. On the boundary, keep the new predictor
+     *  RHS and recover the saved speed before imposing the parent's flux. */
+    template <int dir, int mode, int slot, int know>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    void face (int i, int j, Side const& a, Real d, Real other) const noexcept
+    {
+        constexpr int dx = dir == 0;
+        constexpr int dy = dir == 1;
+        const bool low  = dx ? i == lo.x : j == lo.y;
+        const bool high = dx ? i > hi.x : j > hi.y;
+        Real speed = a.live(i,j,0,slot);
+        if (low || high) {
+            const int x = i-dx;
+            const int y = j-dy;
+            speed = a.saved(i,j,0,slot);
+            const Real left = low ? parent_zeta(x,y,0,slot) : zeta(x,y,0,know);
+            const Real right = high ? parent_zeta(i,j,0,slot) : zeta(i,j,0,know);
+            remora_boundary::apply_transport(speed, a.flux, a.mask, i, j,
+                h(x,y,0), left, h(i,j,0), right);
+            a.live(i,j,0,slot) = speed;
+            if (low)  { other = left + h(x,y,0); }
+            if (high) { d = right + h(i,j,0); }
+        }
+        add<mode>(a,i,j,d+other,speed);
+    }
+};
 #endif
+
+// Reads from older time levels on a pipelined patch. In the full
+// replay the surface ghost is copied from krhs to all three levels,
+// while an interface speed at kstp comes from the saved interpolant.
+struct StageBoundary
+{
+    Dim3 lo, hi;
+    Array4<Real const> u, v;
+
+    /** Read the old free surface after accounting for the ghost fill. */
+    template <bool pipeline, class A>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    Real surface (A const& z, int i, int j, int kstp, int krhs) const noexcept
+    {
+        if constexpr (pipeline) {
+            if (i < lo.x || i > hi.x || j < lo.y || j > hi.y) { return z(i,j,0,krhs); }
+        }
+        return z(i,j,0,kstp);
+    }
+
+    /** Read the old velocity after accounting for the normal face restriction. */
+    template <bool pipeline, int dir>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    Real speed (Array4<Real> const& a, int i, int j, int kstp) const noexcept
+    {
+        if constexpr (pipeline) {
+            if (dir == 0 && (i == lo.x || i > hi.x)) { return u(i,j,0,kstp); }
+            if (dir == 1 && (j == lo.y || j > hi.y)) { return v(i,j,0,kstp); }
+        }
+        return a(i,j,0,kstp);
+    }
+};
 
 /** \brief f(i,j,k,dir) on the x-faces bx (dir 0) and the y-faces by (dir 1), with dir a
  *         std::integral_constant. On GPU one kernel over the boxes' bounding box covers both,
@@ -390,10 +512,10 @@ struct FreeSurfaceAndFluxes : ScratchFields
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
     Real pmn (int i, int j, int k) const noexcept { return metr(i,j,k,MetricR::pmn); }
 
-    template <bool Tiled = false, class T1, class T2>
+    template <bool Tiled = false, bool pipeline = false, class T1, class T2>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
     void zeta_step (int i, int j, T1 sch, T2 store_direct, bool save = true,
-                    Real tile_mask = one) const noexcept
+                    Real tile_mask = one, StageBoundary const& bd = {}) const noexcept
     {
         const Real mask = Tiled ? tile_mask : mskr(i,j,0);
         // The tile reads pm and pn for both velocity directions. Recreate
@@ -409,17 +531,29 @@ struct FreeSurfaceAndFluxes : ScratchFields
         } else if (sch.value == leapfrog) {
             rhs_zeta = (DUon(i,j,0)-DUon(i+1,j,0))+
                        (DVom(i,j,0)-DVom(i,j+1,0));
-            zeta_new = (zeta(i,j,0,kstp)+
+            zeta_new = (bd.surface<pipeline>(zeta,i,j,kstp,krhs)+
                         metric*zcff1*rhs_zeta) * mask;
-            zw = zcff5*zeta(i,j,0,krhs)+
-                 zcff4*(zeta(i,j,0,kstp)+zeta_new);
+            if constexpr (pipeline) {
+                // The reference rounds the sum term before fusing zcff5.
+                zw = std::fma(zcff5, zeta(i,j,0,krhs), zcff4*
+                    (bd.surface<pipeline>(zeta,i,j,kstp,krhs)+zeta_new));
+            } else {
+                zw = zcff5*zeta(i,j,0,krhs)+zcff4*(zeta(i,j,0,kstp)+zeta_new);
+            }
         } else {
-            Real cff=zcff1*((DUon(i,j,0)-DUon(i+1,j,0))+
-                            (DVom(i,j,0)-DVom(i,j+1,0)));
-            zeta_new = zeta(i,j,0,kstp)+
-                metric*(cff+
-                            zcff2*rzeta(i,j,0,kstp)-
-                            zcff3*rzeta(i,j,0,ptsk));
+            const Real divergence = (DUon(i,j,0)-DUon(i+1,j,0))+
+                                    (DVom(i,j,0)-DVom(i,j+1,0));
+            if constexpr (pipeline) {
+                // Fuse the divergence with the already rounded history
+                // term, then subtract the second history term.
+                const Real combined = std::fma(zcff1, divergence, zcff2*rzeta(i,j,0,kstp));
+                const Real full = std::fma(-zcff3,rzeta(i,j,0,ptsk),combined);
+                zeta_new = std::fma(metric,full,bd.surface<pipeline>(zeta,i,j,kstp,krhs));
+            } else {
+                const Real cff=zcff1*divergence;
+                zeta_new = zeta(i,j,0,kstp)+metric*(cff+
+                    zcff2*rzeta(i,j,0,kstp)-zcff3*rzeta(i,j,0,ptsk));
+            }
             zeta_new *= mask;
             // Keep the separate kernel's rounding of the second product.
             if constexpr (Tiled) {
@@ -437,7 +571,9 @@ struct FreeSurfaceAndFluxes : ScratchFields
 
         if (!save) { return; }
         if (store_direct.value) {
-            zeta(i,j,0,knew) = zeta_new;
+            if (!pipeline || (i >= bd.lo.x && i <= bd.hi.x && j >= bd.lo.y && j <= bd.hi.y)) {
+                zeta(i,j,0,knew) = zeta_new;
+            }
             if (store_rhs) { rzeta(i,j,0,krhs) = rhs_zeta; }
         } else {
             znew(i,j,0,0) = zeta_new;
@@ -748,27 +884,29 @@ struct MomentumStep : ScratchFields
     // forcing added, and Dstp = zeta(kstp) + h. If predictor step, load right-side-term
     // into shared arrays for the subsequent corrector step.
     //
-    template <bool Tiled = false, class T1>
+    template <bool Tiled = false, bool pipeline = false, class T1>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
     void step_u (int i, int j, Real rhs, T1 am3, bool is_pred,
-                 Real tile_mask = one) const noexcept
+                 Real tile_mask = one, StageBoundary const& bd = {}) const noexcept
     {
         const Real mask = Tiled ? tile_mask : msku(i,j,0);
         const Real cff = Tiled
             ? (pm(i,j,0)+pm(i-1,j,0))*(pn(i,j,0)+pn(i-1,j,0)) : pmn4_u(i,j,0);
         Real Dnew_avg=one/(Dnew(i,j,0)+Dnew(i-1,j,0));
-        Real Dstp_sum=(zeta(i,j,0,kstp)+h(i,j,0))+(zeta(i-1,j,0,kstp)+h(i-1,j,0));
+        const Real Dstp_sum = (bd.surface<pipeline>(zeta,i,j,kstp,krhs)+h(i,j,0))
+                           + (bd.surface<pipeline>(zeta,i-1,j,kstp,krhs)+h(i-1,j,0));
+        const Real old_speed = bd.speed<pipeline,0>(ubar,i,j,kstp);
         if (am3.value) {
-            ubar(i,j,0,knew)=(ubar(i,j,0,kstp)*Dstp_sum+
+            ubar(i,j,0,knew)=(old_speed*Dstp_sum+
                              cff*(mcff1*rhs+
                                   mcff2*rubar(i,j,0,kstp)-
                                   mcff3*rubar(i,j,0,ptsk)))*Dnew_avg * mask;
         } else if constexpr (Tiled) {
             // The original predictor rounds the forcing product before the FMA.
-            ubar(i,j,0,knew) = std::fma(ubar(i,j,0,kstp), Dstp_sum, cff*mcff1*rhs)
+            ubar(i,j,0,knew) = std::fma(old_speed, Dstp_sum, cff*mcff1*rhs)
                               * Dnew_avg * mask;
         } else {
-            ubar(i,j,0,knew)=(ubar(i,j,0,kstp)*Dstp_sum+
+            ubar(i,j,0,knew)=(old_speed*Dstp_sum+
                               cff*mcff1*rhs)*Dnew_avg * mask;
         }
         if (is_pred) {
@@ -776,26 +914,28 @@ struct MomentumStep : ScratchFields
         }
     }
 
-    template <bool Tiled = false, class T1>
+    template <bool Tiled = false, bool pipeline = false, class T1>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
     void step_v (int i, int j, Real rhs, T1 am3, bool is_pred,
-                 Real tile_mask = one) const noexcept
+                 Real tile_mask = one, StageBoundary const& bd = {}) const noexcept
     {
         const Real mask = Tiled ? tile_mask : mskv(i,j,0);
         const Real cff = Tiled
             ? (pm(i,j,0)+pm(i,j-1,0))*(pn(i,j,0)+pn(i,j-1,0)) : pmn4_v(i,j,0);
         Real Dnew_avg=one/(Dnew(i,j,0)+Dnew(i,j-1,0));
-        Real Dstp_sum=(zeta(i,j,0,kstp)+h(i,j,0))+(zeta(i,j-1,0,kstp)+h(i,j-1,0));
+        const Real Dstp_sum = (bd.surface<pipeline>(zeta,i,j,kstp,krhs)+h(i,j,0))
+                           + (bd.surface<pipeline>(zeta,i,j-1,kstp,krhs)+h(i,j-1,0));
+        const Real old_speed = bd.speed<pipeline,1>(vbar,i,j,kstp);
         if (am3.value) {
-            vbar(i,j,0,knew)=(vbar(i,j,0,kstp)*Dstp_sum+
+            vbar(i,j,0,knew)=(old_speed*Dstp_sum+
                              cff*(mcff1*rhs+
                                   mcff2*rvbar(i,j,0,kstp)-
                                   mcff3*rvbar(i,j,0,ptsk)))*Dnew_avg * mask;
         } else if constexpr (Tiled) {
-            vbar(i,j,0,knew) = std::fma(vbar(i,j,0,kstp), Dstp_sum, cff*mcff1*rhs)
+            vbar(i,j,0,knew) = std::fma(old_speed, Dstp_sum, cff*mcff1*rhs)
                               * Dnew_avg * mask;
         } else {
-            vbar(i,j,0,knew)=(vbar(i,j,0,kstp)*Dstp_sum+
+            vbar(i,j,0,knew)=(old_speed*Dstp_sum+
                               cff*mcff1*rhs)*Dnew_avg * mask;
         }
         if (is_pred) {
@@ -929,9 +1069,9 @@ REMORA::advance_2d (int lev,
     // Include indx1 updates for diagnostic purposes?
     //indx1-=1;
     ptsk-=1;
-    // Each call overwrites the transport arrays. The split passes use the
-    // global scratch as workspace. Tiled passes use shared memory for that
-    // work and reserve the global scratch for the fixed products below.
+    // Split passes use global scratch to connect the stages of one update.
+    // Tiled passes use shared memory instead. An isolated fine patch can
+    // keep two sets of transports, reading one as it writes the next.
     MultiFab& mf_DUon = *vec_DUon[lev];
     MultiFab& mf_DVom = *vec_DVom[lev];
 
@@ -969,6 +1109,13 @@ REMORA::advance_2d (int lev,
     // time averages must see the fluxes as they are after it, so then they are taken in a
     // separate pass later; otherwise in the flux pass itself.
     const bool exchange_flux = cf_flux || !uvbar_exchanged_after_bcs[lev][krhs];
+#ifdef AMREX_USE_CUDA
+    // The complete cache test is invariant throughout this fast loop.
+    // For an isolated nonperiodic box the mask is a subset of the ghost
+    // band. Equal counts imply every ghost is supplied by the parent.
+    bool pipelined = false;
+    constexpr int alt_u = n_coeff, alt_v = alt_u+1;
+#endif
 
     // Barotropic mass fluxes DUon and DVom: ubar and vbar times the depth zeta(krhs) + h
     // averaged to the face and the face length, both directions in one launch, with their
@@ -1001,6 +1148,19 @@ REMORA::advance_2d (int lev,
         Array4<Real> const& DV_avg2 = mf_DV_avg2->array(mfi);
         Array4<Real> const& Zt_avg1 = mf_Zt_avg1->array(mfi);
 #ifdef AMREX_USE_CUDA
+        if (first_replay >= 1 && my_iif >= first_replay && my_iif < nfast
+            && std::is_same_v<Real,double> && Gpu::inLaunchRegion() && NGROW == 2
+            && solverChoice.use_coriolis && solverChoice.use_curvilinear_grid
+            && solverChoice.uv_Hadv_scheme == AdvectionScheme::upstream3
+            && mf.nComp() > alt_v) {
+            const auto& cache = cf_2d_cache[lev];
+            const auto& band = cf_band[lev];
+            pipelined = cache[0].pts.size(mfi) == band[0].size(mfi)
+                      && cache[1].pts.size(mfi) == band[1].size(mfi)
+                      && cache[2].pts.size(mfi) == band[2].size(mfi);
+            AMREX_ALWAYS_ASSERT(!exchange_flux && Gpu::inStreamOrderedRegion() && lev > 0);
+            if (pipelined && (!predictor_2d_step || my_iif > first_replay)) { continue; }
+        }
         if (first_replay >= 0 && (!predictor_2d_step || my_iif > first_replay)) {
             // The first predictor uses the completed unbatched fill. Here
             // krhs is the previous stage's knew, including for the final
@@ -1208,8 +1368,14 @@ REMORA::advance_2d (int lev,
 
 
 
-        Array4<Real const> const& DUon = mf_DUon.const_array(mfi);
-        Array4<Real const> const& DVom = mf_DVom.const_array(mfi);
+        auto DUon = mf_DUon.const_array(mfi);
+        auto DVom = mf_DVom.const_array(mfi);
+#ifdef AMREX_USE_CUDA
+        if (pipelined && !predictor_2d_step) {
+            DUon = mf.const_array(mfi,alt_u);
+            DVom = mf.const_array(mfi,alt_v);
+        }
+#endif
 
         auto rhs_ubar = mf.array(mfi,rhs_ubar_comp);
         auto rhs_vbar = mf.array(mfi,rhs_vbar_comp);
@@ -1347,7 +1513,8 @@ REMORA::advance_2d (int lev,
         // owning thread. The two stencils communicate through the scratch and
         // flux data. Recompute their one-cell overlap in each block, keeping
         // the 15 temporary planes in shared memory. Each output, including the
-        // ghost ring of zeta, has one owner. Neither stencil reads knew.
+        // ghost ring of zeta, has one owner. Only that thread may use its
+        // new value for the next transport or the time averages.
         if (Gpu::inLaunchRegion() && std::is_same_v<Real,double> && direct
             && !nudge && use_cor && use_curv && upstream3
             && knew != kstp && knew != krhs && tbxp1D == rbx
@@ -1365,7 +1532,8 @@ REMORA::advance_2d (int lev,
             // including the first. advance_2d_onestep always calls the predictor
             // first. Box layout, advection, forcing options and GPU launch
             // mode are fixed until this level returns to the 3D equations.
-            // No temporary fields in the tiled path use global scratch.
+            // On a pipelined level the two remaining global planes
+            // alternate with the face fields across stages.
             static_assert(int(n_coeff) <= int(n_scratch_comps));
             const auto coeff = mf.const_array(mfi);
             if (first_2d_step && predictor_2d_step) {
@@ -1394,10 +1562,47 @@ REMORA::advance_2d (int lev,
             }
             // Specialize the two choices of kstp. Only after the first
             // pair do they also determine the read and write slots.
+            ChildTransport next{};
+            const int tiles = blocks_x * blocks_y;
+            int total_blocks = tiles;
+            if (pipelined) {
+                const auto& cache = cf_2d_cache[lev];
+                const auto& flux = cf_iface_flux[lev];
+                next.u = {cache[0].vals->const_array(mfi),
+                    FPr_ubar[lev-1].KeptFaces().second.const_array(mfi),
+                    flux.u->const_array(mfi), ms.msku, vec_metric_u[lev]->const_array(mfi,MetricU::on_u),
+                    predictor_2d_step ? mf.array(mfi,alt_u) : mf_DUon.array(mfi), DU_avg1,DU_avg2,ubar};
+                next.v = {cache[1].vals->const_array(mfi),
+                    FPr_vbar[lev-1].KeptFaces().second.const_array(mfi),
+                    flux.v->const_array(mfi), ms.mskv, vec_metric_v[lev]->const_array(mfi,MetricV::om_v),
+                    predictor_2d_step ? mf.array(mfi,alt_v) : mf_DVom.array(mfi), DV_avg1,DV_avg2,vbar};
+                next.parent_zeta = cache[2].vals->const_array(mfi);
+                next.zeta = zeta;
+                next.h = h;
+                next.avg = mf_Zt_avg1->array(mfi);
+                next.lo = lo;
+                next.hi = hi;
+                // Use the weights of the following stage. The auxiliary
+                // predictor applies its own weights in the replay.
+                if (predictor_2d_step) {
+                    next.w2 = Real(5.0)/Real(12.0)*weight2[my_iif];
+                } else if (my_iif+1 < nfast) {
+                    next.w1 = weight1[my_iif];
+                    next.w2 = (Real(8.0)/Real(12.0))*weight2[my_iif+1]
+                             -(one/Real(12.0))*weight2[my_iif+2];
+                }
+                const int g = NGROW+1;
+                const int exterior = 2*g*(bxD.length(0)+bxD.length(1)+2*g);
+                total_blocks += (exterior + threads-1) / threads;
+            }
+            // The last corrector lets the auxiliary step restore all
+            // three ghost and interface slots before the 3D advance.
+            const bool last = !predictor_2d_step && my_iif+1 == nfast;
             AnyCTO(TypeList<CompileTimeOptions<first_step,leapfrog,adams_moulton>,
-                            CompileTimeOptions<0,1>>{}, {scheme, kstp},
-            [&] (auto const& f) { amrex::launch<threads>(blocks_x * blocks_y, Gpu::gpuStream(), f); },
-            [=] AMREX_GPU_DEVICE (auto sch, auto start) noexcept
+                            CompileTimeOptions<0,1>, CompileTimeOptions<0,1>>{},
+                   {scheme,kstp,int(pipelined)},
+            [&] (auto const& f) { amrex::launch<threads>(total_blocks, Gpu::gpuStream(), f); },
+            [=] AMREX_GPU_DEVICE (auto sch, auto start, auto pipe) noexcept
             {
                 constexpr int curr = decltype(start)::value;
                 constexpr bool pred = decltype(sch)::value == leapfrog;
@@ -1405,6 +1610,17 @@ REMORA::advance_2d (int lev,
                 const int tx = threadIdx.x % nx;
                 const int ty = threadIdx.x / nx;
                 const int block = static_cast<int>(blockIdx.x);
+                constexpr bool fused = decltype(pipe)::value && decltype(sch)::value != first_step;
+                constexpr int dest = pred ? 2 : 1-curr;
+                constexpr int know = pred ? 1-curr : curr;
+                constexpr int mode = pred ? avg_corr : avg_pred;
+                const StageBoundary bd{lo, hi, next.u.saved, next.v.saved};
+                if (fused && block >= tiles) {
+                    if (!last) {
+                        next.exterior<mode,dest>((block-tiles)*threads + int(threadIdx.x));
+                    }
+                    return;
+                }
                 const int x0 = lo.x + (block % blocks_x) * (nx - 2) - 1;
                 const int y0 = lo.y + (block / blocks_x) * (ny - 2) - 1;
                 const int i = x0 + tx;
@@ -1427,8 +1643,12 @@ REMORA::advance_2d (int lev,
                     const bool save = (tx > 0 || i < lo.x) && tx < nx - 1
                                    && (ty > 0 || j < lo.y) && ty < ny - 1;
                     masks = coeff(i,j,0,mask_word);
-                    s.zeta_step<true>(i, j, sch, on, save,
-                        TileMasks::get<TileMasks::rho>(masks, s.mskr, i, j));
+                    s.zeta_step<true,fused>(i, j, sch, on, save,
+                        TileMasks::get<TileMasks::rho>(masks, s.mskr, i, j), bd);
+                    if (fused && !last && !pred && save && i >= lo.x && i <= hi.x
+                        && j >= lo.y && j <= hi.y) {
+                        next.avg(i,j,0) += next.w1*s.zeta(i,j,0,dest);
+                    }
                     if (j >= lo.y && j <= hi.y) { s.adv_u_rho(i, j, on); }
                     if (i >= lo.x && i <= hi.x) { s.adv_v_rho(i, j, on); }
                     s.visc_rho<true>(i, j, coeff);
@@ -1459,8 +1679,11 @@ REMORA::advance_2d (int lev,
                         } else {
                             rhs += m.rufrc(i,j,0);
                         }
-                        m.step_u<true>(i, j, rhs, am3, is_pred,
-                            TileMasks::get<TileMasks::u>(masks, m.msku, i, j));
+                        m.step_u<true,fused>(i, j, rhs, am3, is_pred,
+                            TileMasks::get<TileMasks::u>(masks, m.msku, i, j), bd);
+                        if (fused && !last) {
+                            next.face<0,mode,dest,know>(i,j,next.u,m.Dnew(i,j,0),m.Dnew(i-1,j,0));
+                        }
                     }
                     if (i <= hi.x && j <= hi.y+1) {
                         Real rhs = m.rhs_v_more<true>(i, j, m.rhs_v_pgadv(i, j), on, on, coeff);
@@ -1469,13 +1692,17 @@ REMORA::advance_2d (int lev,
                         } else {
                             rhs += m.rvfrc(i,j,0);
                         }
-                        m.step_v<true>(i, j, rhs, am3, is_pred,
-                            TileMasks::get<TileMasks::v>(masks, m.mskv, i, j));
+                        m.step_v<true,fused>(i, j, rhs, am3, is_pred,
+                            TileMasks::get<TileMasks::v>(masks, m.mskv, i, j), bd);
+                        if (fused && !last) {
+                            next.face<1,mode,dest,know>(i,j,next.v,m.Dnew(i,j,0),m.Dnew(i,j-1,0));
+                        }
                     }
                 }
             });
             continue;
         }
+        AMREX_ALWAYS_ASSERT(!pipelined);
 #endif
 
         // The split passes need a per-tile flux array for advection,
@@ -1680,8 +1907,8 @@ REMORA::advance_2d (int lev,
     box_local.reset();
 
 #ifdef AMREX_USE_CUDA
-    // Every non-auxiliary stage has a following transport launch, even
-    // the last corrector. Nothing else reads the patch between stages.
+    // The following transport handles the fill, either in the stencil
+    // itself or in the replay. The auxiliary predictor always replays.
     if (first_replay >= 0 && my_iif < nfast) {
         uvbar_exchanged_after_bcs[lev][knew] = 1;
         return;

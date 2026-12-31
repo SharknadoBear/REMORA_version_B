@@ -749,7 +749,8 @@ public:
     amrex::Vector<std::unique_ptr<amrex::MultiFab>> vec_DVom;
     /** \brief Scratch for the barotropic step: the n_scratch_2d fields one pass of
      *  advance_2d hands the next (new depth, free-surface pressure-gradient terms, and the
-     *  momentum right-hand sides stored at their face index), cell-centered 2D */
+     *  momentum right-hand sides stored at their face index), cell-centered 2D. CUDA fine
+     *  levels reserve one additional plane so the tiled pass can alternate transports. */
     amrex::Vector<std::unique_ptr<amrex::MultiFab>> vec_scratch_2d;
     static constexpr int n_scratch_2d = 7;
     /** \brief A fine level's advective tracer fluxes on its faces, kept only when OpenMP
