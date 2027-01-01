@@ -115,6 +115,44 @@ void exchange_uvbar_and_zeta_corners (MultiFab& ubar, MultiFab& vbar, MultiFab* 
     });
 }
 
+#if defined(AMREX_USE_CUDA) && !defined(AMREX_ARRAY4_64BIT_INDEX) && !defined(AMREX_DEBUG) && !defined(AMREX_BOUND_CHECK)
+// Evaluate the origin term once per array on the host. In this build
+// AMReX guarantees a component fits in an int. The absolute indices can
+// still be large or negative, so do the spatial arithmetic modulo 2^32.
+// No pointer is formed outside the allocation. Preserve the full Long
+// component stride and leave Array4 checks intact in diagnostic builds.
+template <class T>
+struct StagePlane
+{
+    T* data = nullptr;
+    Long component = 0;
+    unsigned row = 0, plane = 0, origin = 0;
+
+    AMREX_GPU_HOST_DEVICE StagePlane () noexcept = default;
+    StagePlane (Array4<T> const& a) noexcept { *this = a; }
+
+    StagePlane& operator= (Array4<T> const& a) noexcept
+    {
+        auto lo = amrex::lbound(a);
+        data = a.dataPtr();
+        component = a.template get_stride<3>();
+        row = static_cast<unsigned>(a.template get_stride<1>());
+        plane = static_cast<unsigned>(a.template get_stride<2>());
+        origin = 0u - unsigned(lo.x) - unsigned(lo.y)*row - unsigned(lo.z)*plane;
+        return *this;
+    }
+
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    T& operator() (int i, int j, int k, int n = 0) const noexcept
+    {
+        unsigned offset = origin + unsigned(i) + unsigned(j)*row + unsigned(k)*plane;
+        return data[Long(offset) + Long(n)*component];
+    }
+};
+#else
+template <class T> using StagePlane = Array4<T>;
+#endif
+
 /** Which time averages of the barotropic fluxes a fast step accumulates */
 enum AvgMode : int { avg_none, avg_first_pred, avg_pred, avg_corr };
 
@@ -125,10 +163,10 @@ enum AvgMode : int { avg_none, avg_first_pred, avg_pred, avg_corr };
  * weights, worked out in advance_2d. The first predictor starts both averages, later
  * predictors add to both, and correctors add to avg2 only; avg_none adds nothing.
  */
-template <int mode>
+template <int mode, class A>
 AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-void accumulate_flux_avg (int i, int j, Real D, Array4<Real> const& avg1,
-                          Array4<Real> const& avg2, Real cff1_wt1, Real cff2_wt) noexcept
+void accumulate_flux_avg (int i, int j, Real D, A const& avg1,
+                          A const& avg2, Real cff1_wt1, Real cff2_wt) noexcept
 {
     if constexpr (mode == avg_first_pred) {
         avg1(i,j,0)=zero;
@@ -252,12 +290,14 @@ struct ChildTransport
 {
     struct Side
     {
-        Array4<Real const> ghost, saved, flux, mask, length;
-        Array4<Real> dst, avg1, avg2, live;
+        StagePlane<Real const> ghost, saved;
+        Array4<Real const> flux, mask;
+        StagePlane<Real const> length;
+        StagePlane<Real> dst, avg1, avg2, live;
     };
     Side u, v;
-    Array4<Real const> parent_zeta, h;
-    Array4<Real> avg, zeta;
+    StagePlane<Real const> parent_zeta, h;
+    StagePlane<Real> avg, zeta;
     Dim3 lo, hi;
     Real w1, w2;
 
@@ -342,7 +382,7 @@ struct ChildTransport
 struct StageBoundary
 {
     Dim3 lo, hi;
-    Array4<Real const> u, v;
+    StagePlane<Real const> u, v;
 
     /** Read the old free surface after accounting for the ghost fill. */
     template <bool pipeline, class A>
@@ -356,9 +396,9 @@ struct StageBoundary
     }
 
     /** Read the old velocity after accounting for the normal face restriction. */
-    template <bool pipeline, int dir>
+    template <bool pipeline, int dir, class A>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    Real speed (Array4<Real> const& a, int i, int j, int kstp) const noexcept
+    Real speed (A const& a, int i, int j, int kstp) const noexcept
     {
         if constexpr (pipeline) {
             if (dir == 0 && (i == lo.x || i > hi.x)) { return u(i,j,0,kstp); }
@@ -507,9 +547,10 @@ struct ScratchFields
  */
 struct FreeSurfaceAndFluxes : ScratchFields
 {
-    Array4<Real const> ubar, vbar, h, rhoS, rhoA, pm, pn, metr, metp, visc2_r, visc2_p;
-    Array4<Real const> mskr, mskp, DUon, DVom, dndx, dmde;
-    Array4<Real> zeta, rzeta, znew, flx;
+    StagePlane<Real const> ubar, vbar, h, rhoS, rhoA, pm, pn, DUon, DVom, dndx, dmde;
+    StagePlane<Real> zeta, rzeta;
+    Array4<Real const> metr, metp, visc2_r, visc2_p, mskr, mskp;
+    Array4<Real> znew, flx;
     Dim3 dlo, dhi;
     Real zcff1, zcff2, zcff3, zcff4, zcff5, fac, sixth;
     int krhs, kstp, knew, ptsk;
@@ -659,7 +700,7 @@ struct FreeSurfaceAndFluxes : ScratchFields
     // but not read.
     template <bool Cached = false>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    void visc_rho (int i, int j, Array4<Real const> const& coeff = {}) const noexcept
+    void visc_rho (int i, int j, StagePlane<Real const> const& coeff = {}) const noexcept
     {
         // The CUDA tile already reads both inverse spacings. Evaluate the
         // ratios in the same order as set_derived_metrics, in FP64.
@@ -739,7 +780,7 @@ struct FreeSurfaceAndFluxes : ScratchFields
     // Both viscous fluxes at a psi point, on [lo:hi+1]^2, from one shared strain term
     template <bool Cached = false>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    void visc_psi (int i, int j, Array4<Real const> const& coeff = {},
+    void visc_psi (int i, int j, StagePlane<Real const> const& coeff = {},
                    Real tile_mask = one) const noexcept
     {
         Real pm_on, pn_om;
@@ -791,9 +832,9 @@ struct FreeSurfaceAndFluxes : ScratchFields
  */
 struct MomentumStep : ScratchFields
 {
-    Array4<Real const> h, rhoA, fcor, pm, pn, metr, metu, metv, msku, mskv, flx, zeta;
-    Array4<Real const> rufrc, rvfrc;
-    Array4<Real> ubar, vbar, rubar, rvbar;
+    StagePlane<Real const> h, rhoA, pm, pn, metu, metv, zeta, rufrc, rvfrc;
+    StagePlane<Real> ubar, vbar, rubar, rvbar;
+    Array4<Real const> fcor, metr, msku, mskv, flx;
     Real g_half, mcff1, mcff2, mcff3;
     int krhs, kstp, knew, ptsk;
 
@@ -1569,7 +1610,7 @@ REMORA::advance_2d (int lev,
             // On a pipelined level the two remaining global planes
             // alternate with the face fields across stages.
             static_assert(int(n_coeff) <= int(n_scratch_comps));
-            const auto coeff = mf.const_array(mfi);
+            const StagePlane<Real const> coeff = mf.const_array(mfi);
             if (first_2d_step && predictor_2d_step) {
                 const auto out = mf.array(mfi);
                 const auto mr = fs.metr, mp = fs.metp;
