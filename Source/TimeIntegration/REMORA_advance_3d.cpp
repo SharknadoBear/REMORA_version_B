@@ -20,20 +20,36 @@ void velocity_column (Box const& box, const Array4<Real>& phi, const Array4<Real
                       const Array4<const Real>& length, const Array4<const Real>& transport,
                       const Array4<const Real>& mask, Real cff, Real dt_lev, int N)
 {
-    ParallelFor(makeSlab(box,2,0), [=] AMREX_GPU_DEVICE (int i, int j, int)
+    constexpr int threads = 128;
+    ParallelFor<threads>(makeSlab(box,2,0), [=] AMREX_GPU_DEVICE (int i, int j, int)
     {
         constexpr int width = velocity_column_layers;
+        const int column = threadIdx.x;
+        // Each thread writes and reads only its own column. Keep the
+        // unscaled thickness sum for the original two / (left + right)
+        // division. Volatile keeps these reusable values in shared memory.
+        __shared__ volatile Real thick[width][threads];
+        __shared__ volatile Real visc[width+1][threads];
         const int im = i-IO, jm = j-JO;
         const Real force = cff * (pm(i,j,0)+pm(im,jm,0)) * (pn(i,j,0)+pn(im,jm,0));
         GpuArray<Real,width> q, cf, dc;
-        const auto H = [=] (int k) { return Real(0.5)*(Hz(im,jm,k)+Hz(i,j,k)); };
-        const auto A = [=] (int k) { return Real(0.5)*(Akv(im,jm,k)+Akv(i,j,k)); };
+        AMREX_UNROLL_LOOP(13)
+        for (int k = 0; k <= width; ++k) {
+            if (k <= N+1) {
+                visc[k][column] = Real(0.5)*(Akv(im,jm,k)+Akv(i,j,k));
+            }
+            if (k < width && k <= N) {
+                thick[k][column] = Hz(im,jm,k)+Hz(i,j,k);
+            }
+        }
+        const auto H = [=] (int k) { return Real(0.5)*thick[k][column]; };
+        const auto A = [=] (int k) -> Real { return visc[k][column]; };
         Real prev_cf = zero, prev_dc = zero;
         AMREX_UNROLL_LOOP(12)
         for (int k = 0; k < width; ++k) {
             if (k <= N) {
                 const Real v = phi(i,j,k) + force*rhs(i,j,k);
-                q[k] = v * (two / (Hz(im,jm,k)+Hz(i,j,k)));
+                q[k] = v * (two / thick[k][column]);
                 if (k > 0) {
                     remora_column::eliminate(dt_lev, one, H(k-1), H(k), A(k-1), A(k), A(k+1),
                                              q[k-1], q[k], prev_cf, prev_dc, cf[k], dc[k]);
