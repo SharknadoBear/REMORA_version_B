@@ -1596,9 +1596,13 @@ REMORA::set_zeta_to_Ztavg (int lev, bool apply_eminusp)
             });
         }
     }
-    Gpu::streamSynchronize();
-
-    vec_Zt_avg1[lev]->FillBoundary(geom[lev].periodicity());
+    // An isolated, nonperiodic patch has no ghost transfer to perform.
+    // Its caller orders this copy after the optional freshwater correction.
+    if (!Gpu::inStreamOrderedRegion() || mf_Zt_avg1->boxArray().size() != 1 ||
+        geom[lev].isAnyPeriodic()) {
+        Gpu::streamSynchronize();
+        mf_Zt_avg1->FillBoundary(geom[lev].periodicity());
+    }
 
     for ( MFIter mfi(*vec_zeta[lev], TilingIfNotGPU()); mfi.isValid(); ++mfi )
     {

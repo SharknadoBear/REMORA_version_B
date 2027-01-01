@@ -506,8 +506,6 @@ REMORA::setup_step (int lev, Real time, Real dt_lev)
         kpp_vmix(lev);
     }
 
-    set_zeta_to_Ztavg(lev);
-
     // prestep computes W over whole columns of every valid cell and the first ghost ring,
     // so only the ghost cells need a value here
     MultiFab mf_W(convert(ba,IntVect(0,0,1)),dm,1,IntVect(NGROW+1,NGROW+1,0));
@@ -518,6 +516,9 @@ REMORA::setup_step (int lev, Real time, Real dt_lev)
 #endif
     local.start(local_forcing);
 #endif
+    // On an isolated patch the free-surface copy, scratch initialization
+    // and prestep can use the same stream. The scratch survives the group.
+    set_zeta_to_Ztavg(lev);
     mf_W.setBndry(zero);
 
 
@@ -698,7 +699,16 @@ REMORA::setup_step (int lev, Real time, Real dt_lev)
     } // MFIter
 
 #ifdef AMREX_USE_GPU
-    local.finish();
+    // Keep the final scalar fill in this group only when the interpolation
+    // reads persistent data, with no mixing callback or boundary-file update.
+    bool local_scalar = local_fills && solverChoice.vert_mixing_type != VertMixingType::GLS;
+#if defined(AMREX_USE_CUDA) && defined(REMORA_USE_NETCDF)
+    if (local_scalar && solverChoice.boundary_from_netcdf) {
+        local_scalar = can_defer_boundary_fill(lev, *vec_sstore[lev], time,
+                                               BCVars::cons_bc, BdyVars::t, ncons);
+    }
+#endif
+    if (!local_scalar) { local.finish(); }
 #endif
     int nnew = (iic +1)% 2;
     nstp = iic % 2;
@@ -713,6 +723,9 @@ REMORA::setup_step (int lev, Real time, Real dt_lev)
     //FillPatch(lev, time, *cons_new[lev], cons_new, BCVars::cons_bc, BdyVars::t);
     FillPatch(lev, time, *vec_sstore[lev], GetVecOfPtrs(vec_sstore), BCVars::cons_bc, BdyVars::t,0,true,true,0,0,dt_lev,*cons_old[lev]);
 
+#ifdef AMREX_USE_GPU
+    local.finish();
+#endif
     // Don't actually want to apply boundary conditions here
     amrex::FillBoundary(Vector<MultiFab*>{vec_Huon[lev].get(), vec_Hvom[lev].get()},
                         geom[lev].periodicity());
