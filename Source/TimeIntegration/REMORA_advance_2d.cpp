@@ -1552,8 +1552,11 @@ REMORA::advance_2d (int lev,
             && (kstp == 0 || kstp == 1) && ptsk == 1-kstp
             && (scheme == first_step || (predictor_2d_step
                 ? (krhs == ptsk && knew == 2) : (knew == ptsk && krhs == 2)))) {
+            // One warp supplies the lower halo and the opposite corners.
+            // Eight rows remain for the faces. Limit register use so three
+            // blocks can share a multiprocessor when shared memory permits.
             constexpr int nx = 32;
-            constexpr int ny = 8;
+            constexpr int ny = 9;
             constexpr int threads = nx * ny;
             const int blocks_x = (bxD.length(0) + nx - 2) / (nx - 2);
             const int blocks_y = (bxD.length(1) + ny - 1) / (ny - 1);
@@ -1632,7 +1635,11 @@ REMORA::advance_2d (int lev,
             AnyCTO(TypeList<CompileTimeOptions<first_step,leapfrog,adams_moulton>,
                             CompileTimeOptions<0,1>, CompileTimeOptions<0,1>>{},
                    {scheme,kstp,int(pipelined)},
-            [&] (auto const& f) { amrex::launch<threads>(total_blocks, Gpu::gpuStream(), f); },
+            [&] (auto const& f) {
+                amrex::launch_global<threads,3>
+                    <<<total_blocks, threads, 0, Gpu::gpuStream()>>>(f);
+                AMREX_GPU_ERROR_CHECK();
+            },
             [=] AMREX_GPU_DEVICE (auto sch, auto start, auto pipe) noexcept
             {
                 constexpr int curr = decltype(start)::value;
