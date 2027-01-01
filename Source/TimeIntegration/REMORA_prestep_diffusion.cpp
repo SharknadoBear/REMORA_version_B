@@ -95,11 +95,22 @@ REMORA::prestep_diffusion (const Box& vel_bx, const Box& gbx,
     if (explicit_part) { fab_FC.resize(bx2d,1,The_Async_Arena()); }
     auto const& FCb = fab_FC.array();
 
+    // For purely implicit momentum diffusion each (i,j,k) has its own
+    // history slots. Schedule the levels independently on CUDA. A nonzero
+    // explicit flux uses the previous level's FCb and still needs a column.
+#ifdef AMREX_USE_CUDA
+    const bool independent = Gpu::inLaunchRegion() && !explicit_part && face != 0 && !ghats;
+#else
+    constexpr bool independent = false;
+#endif
+    const Box& work = independent ? gbxvel : bx2d;
+    const int count = independent ? 1 : N+1;
     AnyCTO(TypeList<CompileTimeOptions<0,1,2>,CompileTimeOptions<0,1,2>,CompileTimeOptions<0,1>>{},
            {face, scheme, explicit_part},
-    [&] (auto const& f) { ParallelFor(bx2d, N+1, f); },
-    [=] AMREX_GPU_DEVICE (int i, int j, int, int k, auto face_c, auto scheme_c, auto expl_c)
+    [&] (auto const& f) { ParallelFor(work, count, f); },
+    [=] AMREX_GPU_DEVICE (int i, int j, int z, int n, auto face_c, auto scheme_c, auto expl_c)
     {
+        const int k = z+n;
         constexpr int io = (face_c.value == 1) ? 1 : 0;
         constexpr int jo = (face_c.value == 2) ? 1 : 0;
 

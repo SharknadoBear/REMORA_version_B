@@ -1,4 +1,8 @@
 #include <REMORA.H>
+#ifdef AMREX_USE_CUDA
+#include <functional>
+#include <type_traits>
+#endif
 
 using namespace amrex;
 
@@ -82,6 +86,89 @@ REMORA::uv3dmix  (const Box& xbx, const Box& ybx,
                  const Real dt_lev)
 {
     BL_PROFILE("REMORA::uv3dmix()");
+#ifdef AMREX_USE_CUDA
+    // Keep the four horizontal fluxes in one layer of shared memory.
+    // Accumulate the 2D forces in the original bottom-to-top order.
+    // Face velocities are written as we go, so the inputs must be separate.
+    const auto before = std::less_equal<Real const*>{};
+    const auto separate = [=] (Array4<Real const> const& old, Array4<Real> const& out) {
+        return before(old.dataPtr()+old.size(), out.dataPtr()) ||
+               before(out.dataPtr()+out.size(), old.dataPtr());
+    };
+    if (Gpu::inLaunchRegion() && std::is_same_v<Real,double> &&
+        xbx.smallEnd(2) == 0 && enclosedCells(xbx).ok() &&
+        xbx.ixType() == IndexType(IntVect(1,0,0)) && ybx.ixType() == IndexType(IntVect(0,1,0)) &&
+        enclosedCells(xbx) == enclosedCells(ybx) &&
+        separate(uold,u) && separate(uold,v) && separate(vold,u) && separate(vold,v)) {
+        const auto lo = amrex::lbound(xbx);
+        const auto hi = amrex::ubound(ybx);
+        const int imax = hi.x+1;
+        const int jmax = hi.y;
+        constexpr int nx = 32, ny = 8, threads = nx*ny;
+        const int nbx = (xbx.length(0)+nx-2)/(nx-1);
+        const int nby = (ybx.length(1)+ny-2)/(ny-1);
+        amrex::launch<threads>(nbx*nby, Gpu::gpuStream(), [=] AMREX_GPU_DEVICE () noexcept
+        {
+            __shared__ Real fx[threads], fe[threads], gx[threads], ge[threads];
+            const int tid = int(threadIdx.x);
+            const int tx = tid % nx, ty = tid / nx;
+            const int b = int(blockIdx.x);
+            const int i = lo.x + (b % nbx)*(nx-1) + tx - 1;
+            const int j = lo.y + (b / nbx)*(ny-1) + ty - 1;
+            const bool own = tx > 0 && ty > 0;
+            const bool do_u = own && i <= imax && j < jmax;
+            const bool do_v = own && i < imax && j <= jmax;
+            const bool rho = (i <= imax && j >= lo.y && j < jmax) ||
+                             (j <= jmax && i >= lo.x && i < imax);
+            const bool psi = i < imax && j < jmax;
+            Real su = do_u ? rufrc(i,j,0) : zero;
+            Real sv = do_v ? rvfrc(i,j,0) : zero;
+
+            // The first row and column supply the low rho fluxes. Shift
+            // the psi fluxes by one in both directions for the high faces.
+            for (int k = 0; k <= hi.z; ++k) {
+                if (k > 0) { __syncthreads(); }
+                if (rho) {
+                    const Real shear = strain_r(i,j,k,Hz,metr,pm,pn,uold,vold,nrhs);
+                    const Real on = metr(i,j,0,MetricR::on_r);
+                    const Real om = metr(i,j,0,MetricR::om_r);
+                    fx[tid] = on*on*visc2_r(i,j,0)*shear;
+                    ge[tid] = om*om*visc2_r(i,j,0)*shear;
+                }
+                if (psi) {
+                    const int x = i+1, y = j+1;
+                    const Real shear = strain_p(x,y,k,Hz,metp,mskp,pm,pn,uold,vold,nrhs);
+                    const Real om = metp(x,y,0,MetricP::om_p);
+                    const Real on = metp(x,y,0,MetricP::on_p);
+                    fe[tid] = om*om*visc2_p(x,y,0)*shear;
+                    gx[tid] = on*on*visc2_p(x,y,0)*shear;
+                }
+                __syncthreads();
+                if (do_u) {
+                    const Real x = pm(i-1,j,0)+pm(i,j,0);
+                    const Real y = pn(i-1,j,0)+pn(i,j,0);
+                    const Real cff = dt_lev*Real(0.25)*x*y;
+                    const Real a = Real(0.5)*y*(fx[tid]-fx[tid-1]);
+                    const Real b1 = Real(0.5)*x*(fe[tid-1]-fe[tid-nx-1]);
+                    u(i,j,k,nnew) += cff*(a+b1);
+                    su += a+b1;
+                }
+                if (do_v) {
+                    const Real x = pm(i,j,0)+pm(i,j-1,0);
+                    const Real y = pn(i,j,0)+pn(i,j-1,0);
+                    const Real cff = dt_lev*Real(0.25)*x*y;
+                    const Real a = Real(0.5)*y*(gx[tid-nx]-gx[tid-nx-1]);
+                    const Real b1 = Real(0.5)*x*(ge[tid]-ge[tid-nx]);
+                    v(i,j,k,nnew) += cff*(a-b1);
+                    sv += a-b1;
+                }
+            }
+            if (do_u) { rufrc(i,j,0) = su; }
+            if (do_v) { rvfrc(i,j,0) = sv; }
+        });
+        return;
+    }
+#endif
     //-----------------------------------------------------------------------
     //  Add in harmonic viscosity s terms.
     //-----------------------------------------------------------------------
