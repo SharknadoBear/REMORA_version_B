@@ -337,7 +337,14 @@ REMORA::Evolve ()
         auto dEvolveTime0 = amrex::second();
 
         // timeStep recurses into finer levels nsubsteps[lev+1] times.
-        timeStep(lev, cur_time, iteration);
+        {
+#ifdef REMORA_USE_NETCDF
+            // Boundary fields and levels often read the same file. Close all
+            // input handles before timing ends and history output starts.
+            NCReadSession boundary_files;
+#endif
+            timeStep(lev, cur_time, iteration);
+        }
 
         cur_time  += dt[0];
 

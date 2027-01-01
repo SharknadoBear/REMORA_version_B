@@ -572,16 +572,16 @@ NCTimeSeriesBoundary::read_in_at_time (std::array<amrex::FArrayBox, AMREX_SPACED
     }
     std::string nc_bdry_file = file_names[file_for_time[itime]];
     int itime_offset = file_itime_offset[itime];
-    ReadNetCDFFile(nc_bdry_file, names, arrays, true, itime_offset); // does work on proc 0 only
-
-    // The values each variable marks as missing, read where the data were and sent to all
+    // Read each record and its missing-value attributes from the same
+    // rank-local handle, including when a series spans several files.
     amrex::Vector<NCMissingMarkers> markers(names.size());
     if (amrex::ParallelDescriptor::IOProcessor()) {
-        auto ncf = ncutils::NCFile::open_local(nc_bdry_file);
+        NCReadSession session;
+        auto& ncf = NCReadSession::file(nc_bdry_file, MPI_COMM_SELF);
+        ReadNetCDFFile(nc_bdry_file, names, arrays, true, itime_offset, &ncf);
         for (int iv = 0; iv < names.size(); iv++) {
             markers[iv] = NCMissingMarkers(ncf.var(names[iv]));
         }
-        ncf.close();
     }
 
     if (amrex::ParallelDescriptor::IOProcessor()) {

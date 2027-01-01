@@ -99,17 +99,24 @@ struct NDArray
  * @param[inout] arrays      vector of data arrays to fill
  * @param[in   ] one_time    whether to read in a single time step of data
  * @param[in   ] fill_time   if reading a single time, what time step to read from the file?
+ * @param[in   ] open_ncf    optional read-only handle for fname on the I/O rank alone.
+ *                           The caller owns the handle and closes it after its last read.
  */
 template<typename DType>
 void ReadNetCDFFile (const std::string& fname, amrex::Vector<std::string> names,
-                     amrex::Vector<NDArray<DType> >& arrays, bool one_time=false, int fill_time=0)
+                     amrex::Vector<NDArray<DType> >& arrays, bool one_time=false, int fill_time=0,
+                     ncutils::NCFile* open_ncf=nullptr)
 {
     BL_PROFILE("ReadNetCDFFile()");
     AMREX_ASSERT(arrays.size() == names.size());
 
     if (amrex::ParallelDescriptor::IOProcessor())
     {
-        auto ncf = ncutils::NCFile::open_local(fname);
+        std::unique_ptr<ncutils::NCFile> own;
+        if (!open_ncf) {
+            own = std::make_unique<ncutils::NCFile>(ncutils::NCFile::open_local(fname));
+        }
+        auto& ncf = open_ncf ? *open_ncf : *own;
 
         /*
         // get the dimension information
@@ -161,7 +168,6 @@ void ReadNetCDFFile (const std::string& fname, amrex::Vector<std::string> names,
 
             ncf.var(vname_to_read).get_all(dataPtr, start, shape);
         }
-        ncf.close();
     }
 }
 
@@ -426,7 +432,7 @@ BuildFABsFromNetCDFFile (const amrex::Box& domain,
 }
 
 /**
- * \brief Keeps the files BuildLocalFABsFromNetCDFFile opens open until the
+ * \brief Keeps files used by the grid and boundary readers open until the
  * outermost session ends, so a run of readers opens each file once.
  *
  * Opening a NetCDF-4 file in parallel costs about a second on a thousand ranks,
