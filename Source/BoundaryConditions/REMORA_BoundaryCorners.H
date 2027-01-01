@@ -16,6 +16,63 @@ inline constexpr int strip_threads = AMREX_GPU_MAX_THREADS;
 inline constexpr int strip_threads = 32;
 #endif
 
+#ifdef AMREX_USE_CUDA
+// On one open axis the physical velocity pass leaves the Flather and
+// Chapman strips untouched. It copies the tangential component at the
+// two walls and prescribes the normal one. The staggered end faces
+// belong to the exterior, as in impose_xvel_bcs and impose_yvel_bcs.
+struct BarotropicWall
+{
+    amrex::Array4<amrex::Real> a;
+    amrex::Array4<amrex::Real const> mask;
+    amrex::Real low, high;
+
+    template <bool XFace>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    void fill (int i, int j, amrex::Dim3 lo, amrex::Dim3 hi, bool wall_x) const noexcept
+    {
+        using amrex::Real;
+        if (!a.contains(i,j,0)) { return; }
+        const int ix = amrex::min(hi.x, amrex::max(lo.x + int(XFace), i));
+        const int jy = amrex::min(hi.y, amrex::max(lo.y + int(!XFace), j));
+        if (wall_x ? i == ix : j == jy) { return; }
+
+        // The adjacent wall value used by a corner was a separate store.
+        // Recreate it from interior data and round before adding the other
+        // strip. No thread reads another thread's result in this pass.
+        const int iw = wall_x ? i : ix;
+        const int jw = wall_x ? jy : j;
+        const Real prescribed = (wall_x ? i < ix : j < jy) ? low : high;
+        const Real value = (XFace == wall_x) ? prescribed : a(ix,jy,0);
+        const Real m = mask(iw,jw,0);
+        Real wall;
+#ifdef __CUDA_ARCH__
+        if constexpr (sizeof(Real) == sizeof(double)) { wall = __dmul_rn(value,m); }
+        else { wall = __fmul_rn(value,m); }
+#else
+        wall = value*m;
+#endif
+        if (ix != i && jy != j) {
+            wall = Real(0.5) * (wall_x ? wall + a(ix,j,0) : a(i,jy,0) + wall);
+        }
+        a(i,j,0) = wall;
+    }
+};
+
+// A corner is filled along x before y. Read the x mask at the clamped
+// row to reconstruct the result of that first pass.
+AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+void wall_surface (amrex::Array4<amrex::Real> const& eta,
+                   amrex::Array4<amrex::Real const> const& mask,
+                   int i, int j, int ix, int jy, int slot) noexcept
+{
+    using amrex::Real;
+    const bool land = mask(i,j,0) == Real(0.0)
+        || (ix != i && jy != j && mask(i,jy,0) == Real(0.0));
+    eta(i,j,0,slot) = land ? Real(0.0) : eta(ix,jy,0,slot);
+}
+#endif
+
 /** \brief Conditions that assign the normal velocity on a domain face before the file fill. */
 inline bool sets_face (int type)
 {

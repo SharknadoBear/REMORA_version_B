@@ -1,6 +1,7 @@
 #include "AMReX_PhysBCFunct.H"
 #include "REMORA_IndexDefines.H"
 #include <REMORA_PhysBCFunct.H>
+#include <REMORA_BoundaryCorners.H>
 
 using namespace amrex;
 
@@ -97,52 +98,9 @@ void REMORAPhysBCFunct::operator() (MultiFab& mf, const MultiFab& msk, int icomp
 } // operator()
 
 #ifdef AMREX_USE_CUDA
-namespace {
-// On one open axis the physical velocity pass leaves the Flather and
-// Chapman strips untouched. It copies the tangential component at the
-// two walls and prescribes the normal one. The staggered end faces
-// belong to the exterior, as in impose_xvel_bcs and impose_yvel_bcs.
-struct BarotropicWall
-{
-    Array4<Real> a;
-    Array4<Real const> mask;
-    Real low, high;
-
-    template <bool XFace>
-    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    void fill (int i, int j, Dim3 lo, Dim3 hi, bool wall_x) const noexcept
-    {
-        if (!a.contains(i,j,0)) { return; }
-        const int ix = amrex::min(hi.x, amrex::max(lo.x + int(XFace), i));
-        const int jy = amrex::min(hi.y, amrex::max(lo.y + int(!XFace), j));
-        if (wall_x ? i == ix : j == jy) { return; }
-
-        // The adjacent wall value used by a corner was a separate store.
-        // Recreate it from interior data and round before adding the other
-        // strip. No thread reads another thread's result in this pass.
-        const int iw = wall_x ? i : ix;
-        const int jw = wall_x ? jy : j;
-        const Real prescribed = (wall_x ? i < ix : j < jy) ? low : high;
-        const Real value = (XFace == wall_x) ? prescribed : a(ix,jy,0);
-        const Real m = mask(iw,jw,0);
-        Real wall;
-#ifdef __CUDA_ARCH__
-        if constexpr (sizeof(Real) == sizeof(double)) { wall = __dmul_rn(value,m); }
-        else { wall = __fmul_rn(value,m); }
-#else
-        wall = value*m;
-#endif
-        if (ix != i && jy != j) {
-            wall = Real(0.5) * (wall_x ? wall + a(ix,j,0) : a(i,jy,0) + wall);
-        }
-        a(i,j,0) = wall;
-    }
-};
-}
-
 bool REMORAPhysBCFunct::fill_barotropic_walls (MultiFab& u, MultiFab& v, MultiFab& z,
                                                const MultiFab& mu, const MultiFab& mv,
-                                               const MultiFab& mr, int icomp) const
+                                               const MultiFab& mr, int icomp, bool defer) const
 {
     const int xu = BCVars::ubar_bc(m_ncons), yv = BCVars::vbar_bc(m_ncons);
     const auto& ubc = m_domain_bcs_type[xu];
@@ -179,12 +137,15 @@ bool REMORAPhysBCFunct::fill_barotropic_walls (MultiFab& u, MultiFab& v, MultiFa
         || !aligned(z,mr,IntVect(0,0,0)) || !aligned(u,mu,IntVect(1,0,0))
         || !aligned(v,mv,IntVect(0,1,0))) { return false; }
 
+    if (defer) { return true; }
+
     const auto lo = lbound(base), hi = ubound(base);
     const Box whole = grow(base,ng);
     const int width = whole.length(0), height = whole.length(1);
     const int rows = ng[1]+1, cols = ng[0]+1;
     const Long horizontal = Long(width)*rows;
     const Long vertical = Long(height-2*rows)*cols;
+    using remora_boundary::BarotropicWall;
     const bool wall_x = wall == 0;
     for (MFIter mfi(z,false); mfi.isValid(); ++mfi) {
         const BarotropicWall x{u.array(mfi,icomp), mu.const_array(mfi),
@@ -211,11 +172,7 @@ bool REMORAPhysBCFunct::fill_barotropic_walls (MultiFab& u, MultiFab& v, MultiFa
             const int ix = amrex::min(hi.x, amrex::max(lo.x, i));
             const int jy = amrex::min(hi.y, amrex::max(lo.y, j));
             if (ix != i || jy != j) {
-                // At a corner y copies the already masked x strip. The
-                // subsequent file pass finishes the innermost corner.
-                const bool land = mask(i,j,0) == Real(0.0)
-                    || (ix != i && jy != j && mask(i,jy,0) == Real(0.0));
-                eta(i,j,0) = land ? Real(0.0) : eta(ix,jy,0);
+                remora_boundary::wall_surface(eta,mask,i,j,ix,jy,0);
             }
         });
     }

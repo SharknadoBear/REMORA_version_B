@@ -2031,12 +2031,16 @@ REMORA::advance_2d (int lev,
             });
 #if defined(AMREX_USE_CUDA) && defined(REMORA_USE_NETCDF)
             // The file fills read zeta at know and only their own field at
-            // knew. The three local fills can therefore all precede them.
+            // knew. On the three-cell surface halo a warp can finish
+            // both strips at a corner. Narrow domains use the ordered fills.
+            const auto& base = geom[lev].Domain();
+            const bool together = base.length(0) >= 7 && base.length(1) >= 7
+                && vec_zeta[lev]->nGrowVect() == IntVect(3,3,0);
             if (Gpu::inLaunchRegion() && Gpu::inStreamOrderedRegion()
                 && solverChoice.boundary_from_netcdf && know != knew
                 && physbcs[lev]->fill_barotropic_walls(*vec_ubar[lev], *vec_vbar[lev],
-                    *vec_zeta[lev], *vec_msku[lev], *vec_mskv[lev], *vec_mskr[lev], knew)) {
-                if (!fill_barotropic_open_edges(knew, know, dt2d)) {
+                    *vec_zeta[lev], *vec_msku[lev], *vec_mskv[lev], *vec_mskr[lev], knew, together)) {
+                if (!fill_barotropic_open_edges(knew, know, dt2d, together)) {
                     fill_from_bdyfiles(lev, *vec_ubar[lev], *vec_msku[lev], t_old[lev],
                                        ubar_bc(), bdy_ubar(), knew, know, ubar_know, dt2d);
                     fill_from_bdyfiles(lev, *vec_vbar[lev], *vec_mskv[lev], t_old[lev],

@@ -1827,8 +1827,8 @@ public:
                           bool ghosts) const;
 
 #if defined(AMREX_USE_CUDA) && defined(REMORA_USE_NETCDF)
-    /** Apply the open pair after a successful batched level-0 wall fill. */
-    bool fill_barotropic_open_edges (int knew, int know, amrex::Real dt2d);
+    /** Apply the open pair, including the wall strips when deferred. */
+    bool fill_barotropic_open_edges (int knew, int know, amrex::Real dt2d, bool walls);
 
     /** No strip touches this patch and no boundary record needs refreshing. */
     bool can_defer_boundary_fill (int lev, const amrex::MultiFab& field, amrex::Real time,

@@ -122,6 +122,78 @@ struct OpenBoundary
         }
     }
 
+    remora_boundary::BarotropicWall x, y;
+
+    // Field 0 is normal to the open edge, 1 tangential, 2 surface.
+    // Away from the open edges the same lane handles all three (3).
+    template <int Dir>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    void wall (int p, int t, Dim3 lo, Dim3 hi, int field) const noexcept
+    {
+        const int i = Dir == 0 ? p : t, j = Dir == 0 ? t : p;
+        if (field == Dir || field == 3) { x.fill<true>(i,j,lo,hi,Dir==1); }
+        if (field == 1-Dir || field == 3) { y.fill<false>(i,j,lo,hi,Dir==1); }
+        if (field >= 2) {
+            const int ix = amrex::min(hi.x,amrex::max(lo.x,i));
+            const int jy = amrex::min(hi.y,amrex::max(lo.y,j));
+            if (Dir == 0 ? j != jy : i != ix) {
+                remora_boundary::wall_surface(surface.a,surface.mask,i,j,ix,jy,next);
+            }
+        }
+    }
+
+    // One 32-thread block owns all intersections of one open strip
+    // with a wall at its end, or both walls for a short strip. The reads
+    // and writes never depend on another block. Pad to whole warps.
+    // Each end covers three ghost columns and two interior columns
+    // (one for the low nodal face). The wall spans three ghosts and
+    // one end face. The central strips exclude these two columns.
+    template <int Dir>
+    void perimeter (Box const& domain) const
+    {
+        const int low = domain.smallEnd(Dir), high = domain.bigEnd(Dir)+1;
+        const EdgeEnds ends{domain.smallEnd(1-Dir), domain.bigEnd(1-Dir)};
+        const int stride = 32*((domain.length(1-Dir)+31)/32);
+        const auto lo = lbound(domain), hi = ubound(domain);
+        const int middle = high-low-4;
+        const int total = 6*stride + 8*middle;
+        const auto edge = *this;
+        ParallelFor<32>(total, [=] AMREX_GPU_DEVICE (int q)
+        {
+            if (q >= 6*stride) {
+                const int r = (q-6*stride)/middle;
+                const int p = low+2+(q-6*stride)%middle;
+                const int t = r < 4 ? ends.first+r-3 : ends.last+r-4;
+                edge.wall<Dir>(p,t,lo,hi,3);
+                return;
+            }
+            const bool lower = q < 3*stride;
+            const int slot = lower ? q : q-3*stride;
+            const int field = slot/stride;
+            const int lane = slot%32;
+            const int group = slot%stride-lane;
+            const int p = (lower ? low-3 : high-2) + lane%5;
+            if (group == 0 || group == stride-32) {
+                if (lane < 20) {
+                    if (group == 0) {
+                        edge.wall<Dir>(p,ends.first-3+lane/5,lo,hi,field);
+                    }
+                    if (group == stride-32) {
+                        edge.wall<Dir>(p,ends.last+lane/5,lo,hi,field);
+                    }
+                }
+#ifdef __CUDA_ARCH__
+                // The old open velocities supply the deeper corners.
+                // Complete those reads and store the adjacent wall
+                // values before fill() overwrites the open strip.
+                __syncwarp();
+#endif
+            }
+            if (lower) { edge.apply<Dir,1>(low,slot,stride,ends); }
+            else { edge.apply<Dir,-1>(high,slot,stride,ends); }
+        });
+    }
+
     template <int Dir>
     void launch (Box const& domain) const
     {
@@ -172,7 +244,7 @@ void fill_opposing_edges (int dir, int merged_type, const Box& low, const Box& h
 #ifdef AMREX_USE_CUDA
 // Called only after fill_barotropic_walls accepted all fields, staggering
 // and boundary conditions on the same complete, nonperiodic level-0 box.
-bool REMORA::fill_barotropic_open_edges (int knew, int know, Real dt2d)
+bool REMORA::fill_barotropic_open_edges (int knew, int know, Real dt2d, bool walls)
 {
     const auto& domain = geom[0].Domain();
     if (domain.length(0) < 7 || domain.length(1) < 7) { return false; }
@@ -197,8 +269,15 @@ bool REMORA::fill_barotropic_open_edges (int knew, int know, Real dt2d)
             vec_h[0]->const_array(mfi), (d == 0 ? vec_pm : vec_pn)[0]->const_array(mfi),
             normal.dat_interp(low).const_array(), normal.dat_interp(high).const_array(),
             level.dat_interp(low).const_array(), level.dat_interp(high).const_array(),
-            know, knew, dt2d, solverChoice.g};
-        if (d == 0) { edge.launch<0>(domain); }
+            know, knew, dt2d, solverChoice.g,
+            {vec_ubar[0]->array(mfi,knew), u.mask,
+             m_bc_extdir_vals[ubar_bc()][0], m_bc_extdir_vals[ubar_bc()][3]},
+            {vec_vbar[0]->array(mfi,knew), v.mask,
+             m_bc_extdir_vals[vbar_bc()][1], m_bc_extdir_vals[vbar_bc()][4]}};
+        if (walls) {
+            if (d == 0) { edge.perimeter<0>(domain); }
+            else { edge.perimeter<1>(domain); }
+        } else if (d == 0) { edge.launch<0>(domain); }
         else { edge.launch<1>(domain); }
     }
     return true;
