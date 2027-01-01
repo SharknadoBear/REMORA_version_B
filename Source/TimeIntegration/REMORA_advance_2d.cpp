@@ -445,6 +445,8 @@ enum ScratchComp : int { Dnew_comp, zwrk_comp, gzeta_comp, gzeta2_comp, gzetaSA_
 
 /** Components of the per-tile momentum fluxes: advection, viscosity, curvilinear terms */
 enum FluxComp : int { aUFx, aUFe, aVFx, aVFe, hUFx, hUFe, hVFx, hVFe, cUFx, cVFe, n_flux_comps };
+// Share only the depth factor. The face update still multiplies by the velocity sum.
+enum TileFlux : int { depth_f = n_flux_comps, n_tile_flux };
 
 /** Time-stepping scheme of a fast step */
 enum Scheme : int { first_step, leapfrog, adams_moulton };
@@ -795,12 +797,13 @@ struct MomentumStep : ScratchFields
     Real g_half, mcff1, mcff2, mcff3;
     int krhs, kstp, knew, ptsk;
 
+    /** Depth times half the local Coriolis area factor at a rho point. */
     template <bool Cached>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    Real f_omn (int i, int j, Array4<Real const> const& coeff) const noexcept
+    Real rotation (int i, int j) const noexcept
     {
-        if constexpr (Cached) { return coeff(i,j,0,coriolis_area); }
-        return fcor(i,j,0)*metr(i,j,0,MetricR::omn);
+        if constexpr (Cached) { return flx(i,j,0,depth_f); }
+        return Real(0.5)*(zeta(i,j,0,krhs)+h(i,j,0)) * (fcor(i,j,0)*metr(i,j,0,MetricR::omn));
     }
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
     Real on_u (int i, int j, int k) const noexcept { return metu(i,j,k,MetricU::on_u); }
@@ -864,12 +867,11 @@ struct MomentumStep : ScratchFields
 
     template <bool Cached = false, class T1, class T2>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    Real rhs_u_more (int i, int j, Real rhs, T1 cor, T2 curv,
-                     Array4<Real const> const& coeff = {}) const noexcept
+    Real rhs_u_more (int i, int j, Real rhs, T1 cor, T2 curv) const noexcept
     {
         if (cor.value) {
-            Real UFx_i   = Real(0.5) * (zeta(i  ,j,0,krhs)+h(i  ,j,0)) * f_omn<Cached>(i  ,j,coeff) * (vbar(i  ,j,0,krhs)+vbar(i  ,j+1,0,krhs));
-            Real UFx_im1 = Real(0.5) * (zeta(i-1,j,0,krhs)+h(i-1,j,0)) * f_omn<Cached>(i-1,j,coeff) * (vbar(i-1,j,0,krhs)+vbar(i-1,j+1,0,krhs));
+            Real UFx_i   = rotation<Cached>(i  ,j) * (vbar(i  ,j,0,krhs)+vbar(i  ,j+1,0,krhs));
+            Real UFx_im1 = rotation<Cached>(i-1,j) * (vbar(i-1,j,0,krhs)+vbar(i-1,j+1,0,krhs));
             rhs += Real(0.5)*(UFx_i + UFx_im1);
         }
 
@@ -884,12 +886,11 @@ struct MomentumStep : ScratchFields
 
     template <bool Cached = false, class T1, class T2>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    Real rhs_v_more (int i, int j, Real rhs, T1 cor, T2 curv,
-                     Array4<Real const> const& coeff = {}) const noexcept
+    Real rhs_v_more (int i, int j, Real rhs, T1 cor, T2 curv) const noexcept
     {
         if (cor.value) {
-            Real VFe_j   = Real(0.5) * (zeta(i,j  ,0,krhs)+h(i,j  ,0)) * f_omn<Cached>(i,j  ,coeff) * (ubar(i,j  ,0,krhs)+ubar(i+1,j  ,0,krhs));
-            Real VFe_jm1 = Real(0.5) * (zeta(i,j-1,0,krhs)+h(i,j-1,0)) * f_omn<Cached>(i,j-1,coeff) * (ubar(i,j-1,0,krhs)+ubar(i+1,j-1,0,krhs));
+            Real VFe_j   = rotation<Cached>(i,j  ) * (ubar(i,j  ,0,krhs)+ubar(i+1,j  ,0,krhs));
+            Real VFe_jm1 = rotation<Cached>(i,j-1) * (ubar(i,j-1,0,krhs)+ubar(i+1,j-1,0,krhs));
             rhs -= Real(0.5)*(VFe_j + VFe_jm1);
         }
 
@@ -1130,10 +1131,15 @@ REMORA::advance_2d (int lev,
     // Whether set_2d_cf_flux may replace the fluxes on the coarse-fine interface faces below
     const bool cf_flux = cf_impose_flux && lev > 0;
 
-    // Whether the fluxes are exchanged after they are computed (see the exchange below). The
-    // time averages must see the fluxes as they are after it, so then they are taken in a
-    // separate pass later; otherwise in the flux pass itself.
-    const bool exchange_flux = cf_flux || !uvbar_exchanged_after_bcs[lev][krhs];
+    // Average the transport only after all exchanges and interface corrections.
+    // On an isolated first predictor, FillBoundary has no other copy to supply.
+    bool local_flux = false;
+#ifdef AMREX_USE_CUDA
+    local_flux = first_2d_step && predictor_2d_step && Gpu::inLaunchRegion()
+        && ParallelDescriptor::NProcs() == 1 && !geom[lev].isAnyPeriodic()
+        && mf_DUon.boxArray().size() == 1 && mf_DVom.boxArray().size() == 1;
+#endif
+    const bool exchange_flux = cf_flux || (!local_flux && !uvbar_exchanged_after_bcs[lev][krhs]);
 #ifdef AMREX_USE_CUDA
     // The complete cache test is invariant throughout this fast loop.
     // For an isolated nonperiodic box the mask is a subset of the ghost
@@ -1537,7 +1543,7 @@ REMORA::advance_2d (int lev,
         // Without nudging, the first predictor can couple each face on its
         // owning thread. The two stencils communicate through the scratch and
         // flux data. Recompute their one-cell overlap in each block, keeping
-        // the 15 temporary planes in shared memory. Each output, including the
+        // the 16 temporary planes in shared memory. Each output, including the
         // ghost ring of zeta, has one owner. Only that thread may use its
         // new value for the next transport or the time averages.
         if (Gpu::inLaunchRegion() && std::is_same_v<Real,double> && direct
@@ -1631,7 +1637,7 @@ REMORA::advance_2d (int lev,
             {
                 constexpr int curr = decltype(start)::value;
                 constexpr bool pred = decltype(sch)::value == leapfrog;
-                __shared__ Real temp[threads * (rhs_ubar_comp + n_flux_comps)];
+                __shared__ Real temp[threads * (rhs_ubar_comp + n_tile_flux)];
                 const int tx = threadIdx.x % nx;
                 const int ty = threadIdx.x / nx;
                 const int block = static_cast<int>(blockIdx.x);
@@ -1661,7 +1667,7 @@ REMORA::advance_2d (int lev,
                     s.store_rhs = pred;
                 }
                 s.scr = Array4<Real>(temp, first, end, rhs_ubar_comp);
-                s.flx = Array4<Real>(temp + threads * rhs_ubar_comp, first, end, n_flux_comps);
+                s.flx = Array4<Real>(temp + threads * rhs_ubar_comp, first, end, n_tile_flux);
                 constexpr std::integral_constant<int,1> on{};
                 Real masks = one;
                 if (i <= hi.x + 1 && j <= hi.y + 1) {
@@ -1678,6 +1684,8 @@ REMORA::advance_2d (int lev,
                     if (i >= lo.x && i <= hi.x) { s.adv_v_rho(i, j, on); }
                     s.visc_rho<true>(i, j, coeff);
                     s.curv_rho(i, j);
+                    s.flx(i,j,0,depth_f) = Real(0.5)*(s.zeta(i,j,0,s.krhs)+s.h(i,j,0))
+                                         * coeff(i,j,0,coriolis_area);
                     if (i >= lo.x && j >= lo.y) {
                         s.adv_u_psi(i, j, on);
                         s.adv_v_psi(i, j, on);
@@ -1699,7 +1707,7 @@ REMORA::advance_2d (int lev,
                                        ? predictor_2d_step : decltype(sch)::value == leapfrog;
                     if (i <= hi.x+1 && j <= hi.y) {
                         Real rhs = m.rhs_u_more<true>(i, j, m.rhs_u_pgadv<true>(i, j),
-                                                      on, on, coeff);
+                                                      on, on);
                         if (decltype(sch)::value == first_step) {
                             rhs = combine_forcing(i,j,rhs,couple,rufrc,ru2d);
                         } else {
@@ -1713,7 +1721,7 @@ REMORA::advance_2d (int lev,
                     }
                     if (i <= hi.x && j <= hi.y+1) {
                         Real rhs = m.rhs_v_more<true>(i, j, m.rhs_v_pgadv<true>(i, j),
-                                                      on, on, coeff);
+                                                      on, on);
                         if (decltype(sch)::value == first_step) {
                             rhs = combine_forcing(i,j,rhs,couple,rvfrc,rv2d);
                         } else {
