@@ -2,6 +2,7 @@
 #include <REMORA_BoxLocalLoops.H>
 #include <REMORA_MaskPoints.H>
 #include <REMORA_InterfaceVelocity.H>
+#include "REMORA_TracerFluxes.H"
 
 #include <cmath>
 #include <optional>
@@ -491,6 +492,9 @@ struct ScratchFields
     Real& gzeta (int i, int j, int k) const noexcept { return scr(i,j,k,gzeta_comp); }
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
     Real& gzeta2 (int i, int j, int k) const noexcept { return scr(i,j,k,gzeta2_comp); }
+    // In the shared tile this plane holds the old total depth instead.
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    Real& old_depth (int i, int j, int k) const noexcept { return scr(i,j,k,gzeta2_comp); }
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
     Real& gzetaSA (int i, int j, int k) const noexcept { return scr(i,j,k,gzetaSA_comp); }
 };
@@ -566,7 +570,14 @@ struct FreeSurfaceAndFluxes : ScratchFields
         zwrk(i,j,0) = zw;
         Real gz = (fac+rhoS(i,j,0))*zw;
         gzeta(i,j,0) = gz;
-        gzeta2(i,j,0) = gz*zw;
+        if constexpr (Tiled) {
+            // The depth at the old step already has both source values
+            // here. Reuse the quadratic pressure plane for the adjacent
+            // face updates. The pressure product is reconstructed below.
+            old_depth(i,j,0) = bd.surface<pipeline>(zeta,i,j,kstp,krhs)+h(i,j,0);
+        } else {
+            gzeta2(i,j,0) = gz*zw;
+        }
         gzetaSA(i,j,0) = zw*(rhoS(i,j,0)-rhoA(i,j,0));
 
         if (!save) { return; }
@@ -805,6 +816,17 @@ struct MomentumStep : ScratchFields
     // separate kernels added them: pressure gradient and advection, then Coriolis (with
     // fomn = fcor/(pm*pn)), curvilinear and viscosity; and the time step it drives.
     //
+    /** Recover the quadratic term in the barotropic pressure gradient. */
+    template <bool Tiled>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    Real quadratic_pressure (int i, int j) const noexcept
+    {
+        if constexpr (!Tiled) { return gzeta2(i,j,0); }
+        // Match the rounding at the original store before taking a difference.
+        return remora_tracer::rounded_product(gzeta(i,j,0),zwrk(i,j,0));
+    }
+
+    template <bool Tiled = false>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
     Real rhs_u_pgadv (int i, int j) const noexcept
     {
@@ -815,13 +837,14 @@ struct MomentumStep : ScratchFields
                        (      gzetaSA(i-1,j,0) + gzetaSA(i,j,0)+
                         third*(   rhoA(i-1,j,0) -    rhoA(i,j,0))*
                              (   zwrk(i-1,j,0) -    zwrk(i,j,0)))+
-                       (gzeta2(i-1,j,0)- gzeta2(i  ,j,0)));
+                       (quadratic_pressure<Tiled>(i-1,j)-quadratic_pressure<Tiled>(i,j)));
 
         rhs -= ((flx(i,j  ,0,aUFx)-flx(i-1,j,0,aUFx)) +
                 (flx(i,j+1,0,aUFe)-flx(i  ,j,0,aUFe)));
         return rhs;
     }
 
+    template <bool Tiled = false>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
     Real rhs_v_pgadv (int i, int j) const noexcept
     {
@@ -832,7 +855,7 @@ struct MomentumStep : ScratchFields
                        (gzetaSA(i,j-1,0)+ gzetaSA(i,j  ,0)+
                         third*(rhoA(i,j-1,0)- rhoA(i,j  ,0))*
                              (zwrk(i,j-1,0)- zwrk(i,j  ,0)))+
-                       (gzeta2(i,j-1,0)- gzeta2(i,j  ,0)));
+                       (quadratic_pressure<Tiled>(i,j-1)-quadratic_pressure<Tiled>(i,j)));
 
         rhs -= ((flx(i+1,j,0,aVFx)-flx(i  ,j,0,aVFx)) +
                 (flx(i  ,j,0,aVFe)-flx(i,j-1,0,aVFe)));
@@ -893,8 +916,9 @@ struct MomentumStep : ScratchFields
         const Real cff = Tiled
             ? (pm(i,j,0)+pm(i-1,j,0))*(pn(i,j,0)+pn(i-1,j,0)) : pmn4_u(i,j,0);
         Real Dnew_avg=one/(Dnew(i,j,0)+Dnew(i-1,j,0));
-        const Real Dstp_sum = (bd.surface<pipeline>(zeta,i,j,kstp,krhs)+h(i,j,0))
-                           + (bd.surface<pipeline>(zeta,i-1,j,kstp,krhs)+h(i-1,j,0));
+        const Real Dstp_sum = Tiled ? old_depth(i,j,0)+old_depth(i-1,j,0)
+            : (bd.surface<pipeline>(zeta,i,j,kstp,krhs)+h(i,j,0)) +
+              (bd.surface<pipeline>(zeta,i-1,j,kstp,krhs)+h(i-1,j,0));
         const Real old_speed = bd.speed<pipeline,0>(ubar,i,j,kstp);
         if (am3.value) {
             ubar(i,j,0,knew)=(old_speed*Dstp_sum+
@@ -923,8 +947,9 @@ struct MomentumStep : ScratchFields
         const Real cff = Tiled
             ? (pm(i,j,0)+pm(i,j-1,0))*(pn(i,j,0)+pn(i,j-1,0)) : pmn4_v(i,j,0);
         Real Dnew_avg=one/(Dnew(i,j,0)+Dnew(i,j-1,0));
-        const Real Dstp_sum = (bd.surface<pipeline>(zeta,i,j,kstp,krhs)+h(i,j,0))
-                           + (bd.surface<pipeline>(zeta,i,j-1,kstp,krhs)+h(i,j-1,0));
+        const Real Dstp_sum = Tiled ? old_depth(i,j,0)+old_depth(i,j-1,0)
+            : (bd.surface<pipeline>(zeta,i,j,kstp,krhs)+h(i,j,0)) +
+              (bd.surface<pipeline>(zeta,i,j-1,kstp,krhs)+h(i,j-1,0));
         const Real old_speed = bd.speed<pipeline,1>(vbar,i,j,kstp);
         if (am3.value) {
             vbar(i,j,0,knew)=(old_speed*Dstp_sum+
@@ -1673,7 +1698,8 @@ REMORA::advance_2d (int lev,
                     const bool is_pred = decltype(sch)::value == first_step
                                        ? predictor_2d_step : decltype(sch)::value == leapfrog;
                     if (i <= hi.x+1 && j <= hi.y) {
-                        Real rhs = m.rhs_u_more<true>(i, j, m.rhs_u_pgadv(i, j), on, on, coeff);
+                        Real rhs = m.rhs_u_more<true>(i, j, m.rhs_u_pgadv<true>(i, j),
+                                                      on, on, coeff);
                         if (decltype(sch)::value == first_step) {
                             rhs = combine_forcing(i,j,rhs,couple,rufrc,ru2d);
                         } else {
@@ -1686,7 +1712,8 @@ REMORA::advance_2d (int lev,
                         }
                     }
                     if (i <= hi.x && j <= hi.y+1) {
-                        Real rhs = m.rhs_v_more<true>(i, j, m.rhs_v_pgadv(i, j), on, on, coeff);
+                        Real rhs = m.rhs_v_more<true>(i, j, m.rhs_v_pgadv<true>(i, j),
+                                                      on, on, coeff);
                         if (decltype(sch)::value == first_step) {
                             rhs = combine_forcing(i,j,rhs,couple,rvfrc,rv2d);
                         } else {
