@@ -1,6 +1,59 @@
 #include <REMORA.H>
 
+#ifdef AMREX_USE_CUDA
+#include "REMORA_TracerFluxes.H"
+#endif
+
 using namespace amrex;
+
+#ifdef AMREX_USE_CUDA
+namespace {
+/** Subtract the advective divergence and integrate in the original bottom-up order. */
+template <int Dir>
+void
+integrate_momentum (Box const& box, Array4<Real const> const& q,
+                    Array4<Real> const& rhs, Array4<Real> const& force,
+                    Array4<Real const> const& fx, Array4<Real const> const& fy,
+                    Array4<Real const> const& W, Array4<Real const> const& area,
+                    Array4<Real const> const& top, Array4<Real const> const& bottom,
+                    int nrhs, int N)
+{
+    ParallelFor(makeSlab(box,2,0), [=] AMREX_GPU_DEVICE (int i, int j, int)
+    {
+        constexpr int x = Dir == 0, y = Dir == 1;
+        constexpr Real a = Real(9.0)/Real(16.0), b = Real(1.0)/Real(16.0);
+        Real total = force(i,j,0);
+        Real low = zero;
+        const Real weight = area(i,j,0);
+        // A face owns the entire column. Only the preceding vertical flux
+        // and the running integral carry over from the previous layer.
+        for (int k = 0; k <= N; ++k) {
+            const int z = k+1;
+            Real high = zero;
+            if (z <= N) {
+                const int below = k == 0 ? 0 : k-1;
+                const int above = z == N ? N : z+1;
+                const Real speed = a*(q(i,j,k,nrhs)+q(i,j,z,nrhs))
+                                 - b*(q(i,j,below,nrhs)+q(i,j,above,nrhs));
+                const Real flow = a*(W(i,j,z)+W(i-x,j-y,z))
+                                - b*(W(i+x,j+y,z)+W(i-2*x,j-2*y,z));
+                high = remora_tracer::rounded_product(speed, flow);
+            }
+            const Real dx = fx(i+y,j,k)-fx(i-x,j,k);
+            const Real dy = fy(i,j+x,k)-fy(i,j-y,k);
+            const Real r = (rhs(i,j,k,nrhs)-(dx+dy)) - (high-low);
+            rhs(i,j,k,nrhs) = r;
+            total += r;
+            const Real wind = (k == N) ? top(i,j,0)*weight : zero;
+            const Real drag = (k == 0) ? -bottom(i,j,0)*weight : zero;
+            total += wind+drag;
+            low = high;
+        }
+        force(i,j,0) = total;
+    });
+}
+} // namespace
+#endif
 
 /**
  * @param[in   ] lev            level to operate on
@@ -241,6 +294,14 @@ REMORA::rhs_uv_3d (int lev,
     //
     AMREX_ASSERT(xbx.smallEnd(2) == 0 && xbx.bigEnd(2) == N);
     AMREX_ASSERT(ybx.smallEnd(2) == 0 && ybx.bigEnd(2) == N);
+#ifdef AMREX_USE_CUDA
+    if (Gpu::inLaunchRegion() && std::is_same_v<Real,double> &&
+        uv_hadv_scheme == AdvectionScheme::upstream3 && N >= 2) {
+        integrate_momentum<0>(xbx,uold,ru,rufrc,UFx,UFe,W,omn_u,sustr,bustr,nrhs,N);
+        integrate_momentum<1>(ybx,vold,rv,rvfrc,VFx,VFe,W,omn_v,svstr,bvstr,nrhs,N);
+        return;
+    }
+#endif
     const Box xbx2d = makeSlab(xbx,2,0);
     const Box ybx2d = makeSlab(ybx,2,0);
     FArrayBox fab_FCu(xbx2d,1,amrex::The_Async_Arena());
