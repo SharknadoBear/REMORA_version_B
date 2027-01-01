@@ -82,6 +82,47 @@ struct FaceGradient
     }
 };
 
+/** Combine the masked gradients in the original upstream or centered order. */
+template <class Up3>
+AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+amrex::Real tracer_flux (Up3 up3, amrex::Real g0, amrex::Real g1, amrex::Real g2,
+                         amrex::Real sum, amrex::Real h) noexcept
+{
+    using namespace amrex;
+    if (up3.value) {
+        const Real curv_i = -g1+g2;
+        const Real curv_im1 = -g0+g1;
+        const Real corr = curv_i*std::min(h,Real(0.0)) + curv_im1*std::max(h,Real(0.0));
+        return h*Real(0.5)*sum - rounded_product(one/Real(6.0),corr);
+    } else {
+        const Real grad_i = Real(0.5)*(g1+g2);
+        const Real grad_im1 = Real(0.5)*(g0+g1);
+        return rounded_product(h*Real(0.5),sum - (one/Real(3.0))*(grad_i-grad_im1));
+    }
+}
+
+/** Compute a tracer flux at a valid face, reusing its two concentrations.
+ *  At a nonperiodic edge, repeat the central masked gradient for the
+ *  exterior gradient, as in the clamped face calculation.
+ */
+template <int Dir, class Up3>
+AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+amrex::Real paired_face (int i, int j, int k, Up3 up3, FaceGradient<Dir> const& g,
+                         amrex::Array4<amrex::Real const> const& transport) noexcept
+{
+    using namespace amrex;
+    constexpr int x = Dir == 0, y = Dir == 1;
+    const int face = Dir == 0 ? i : j;
+    const Real left  = g.q(i-x,j-y,k);
+    const Real right = g.q(i,j,k);
+    const Real g1 = rounded_product(right-left,g.mask(i,j,0));
+    const Real g0 = face == g.lo ? g1 :
+        rounded_product(left-g.q(i-2*x,j-2*y,k),g.mask(i-x,j-y,0));
+    const Real g2 = face == g.hi ? g1 :
+        rounded_product(g.q(i+x,j+y,k)-right,g.mask(i+x,j+y,0));
+    return tracer_flux(up3,g0,g1,g2,right+left,transport(i,j,k));
+}
+
 // Tracer values use component zero of the passed view. Gradients use nrhs.
 // Keep the same face expression for stored and on-demand fluxes.
 template <int Dir, class G, class Up3>
@@ -97,16 +138,7 @@ amrex::Real face_flux (int i, int j, int k, Up3 up3,
     const Real g2 = grad(i+di,j+dj,k);
     const Real sum = q(i,j,k)+q(i-di,j-dj,k);
     const Real h = transport(i,j,k);
-    if (up3.value) {
-        const Real curv_i = -g1+g2;
-        const Real curv_im1 = -g0+g1;
-        const Real corr = curv_i*std::min(h,Real(0.0)) + curv_im1*std::max(h,Real(0.0));
-        return h*Real(0.5)*sum - rounded_product(one/Real(6.0),corr);
-    } else {
-        const Real grad_i = Real(0.5)*(g1+g2);
-        const Real grad_im1 = Real(0.5)*(g0+g1);
-        return rounded_product(h*Real(0.5),sum - (one/Real(3.0))*(grad_i-grad_im1));
-    }
+    return tracer_flux(up3,g0,g1,g2,sum,h);
 }
 
 struct HorizontalFaces
@@ -229,6 +261,7 @@ inline void advect_tile (amrex::Box const& bx, HorizontalFaces const& faces,
     using namespace amrex;
     static_assert(Count == 1 || Count == 2);
     AMREX_ASSERT(!faces.FX && !faces.FE);
+    AMREX_ASSERT(Count != 2 || (faces.gx.nrhs == 0 && faces.gy.nrhs == 0));
     const auto hi = amrex::ubound(bx);
     const auto gx = faces.gx;
     const auto gy = faces.gy;
@@ -265,14 +298,16 @@ inline void advect_tile (amrex::Box const& bx, HorizontalFaces const& faces,
             if (own_y && i <= hi.x+1) {
                 auto grad = gx;
                 grad.q = Array4<Real const>(gx.q,n);
-                const Real flux = face_flux<0>(i,j,k,up3,grad.q,u,grad);
+                const Real flux = Count == 2 ? paired_face<0>(i,j,k,up3,grad,u)
+                    : face_flux<0>(i,j,k,up3,grad.q,u,grad);
                 fx[n][tid] = flux;
                 if (reg.x && (own_x || i == hi.x+1)) { reg.x(i,j,k,n) = flux * reg.dx; }
             }
             if (own_x && j <= hi.y+1) {
                 auto grad = gy;
                 grad.q = Array4<Real const>(gy.q,n);
-                const Real flux = face_flux<1>(i,j,k,up3,grad.q,v,grad);
+                const Real flux = Count == 2 ? paired_face<1>(i,j,k,up3,grad,v)
+                    : face_flux<1>(i,j,k,up3,grad.q,v,grad);
                 fy[n][tid] = flux;
                 if (reg.y && (own_y || j == hi.y+1)) { reg.y(i,j,k,n) = flux * reg.dy; }
             }
