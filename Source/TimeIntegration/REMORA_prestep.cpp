@@ -1,6 +1,7 @@
 #include <REMORA.H>
 #include <REMORA_Shortwave.H>
 #include "REMORA_TracerFluxes.H"
+#include "REMORA_TracerPredictor.H"
 
 using namespace amrex;
 
@@ -191,8 +192,7 @@ REMORA::prestep (int lev,
             const Real w1 = (iic == ntfirst) ? one : Real(0.5)+gamma;
             const Real w2 = (iic == ntfirst) ? zero : Real(0.5)-gamma;
             const Real dtau = dtau_pred;
-            remora_tracer::advect_tile<2>(bx, faces,
-            [=] AMREX_GPU_DEVICE (int i, int j, int k, int n,
+            const auto advance = [=] AMREX_GPU_DEVICE (int i, int j, int k, int n,
                                   Real xlo, Real xhi, Real ylo, Real yhi)
             {
                 const Real h = Hz(i,j,k);
@@ -212,7 +212,23 @@ REMORA::prestep (int lev,
                 const Real low  = k == 0 ? dt_lev*bottom(i,j,0,n) : zero;
                 const Real high = k == N ? dt_lev*surface(i,j,0,n) : zero;
                 current(i,j,k,n) = old(i,j,k,n)*Real(0.5)*(h+h)+(high-low);
-            });
+            };
+            if (remora_tracer::mix_with_predictor(solverChoice, ncons, bool(vec_ghats[lev]),
+                    bx, N, nrhs, nstp, nnew, old, current)) {
+                const remora_tracer::HorizontalMix mix{Hz,vec_diff2[lev]->const_array(mfi),
+                    vec_metric_u[lev]->const_array(mfi,MetricU::pmon_u),
+                    vec_metric_v[lev]->const_array(mfi,MetricV::pnom_v)};
+                remora_tracer::predict_and_mix(bx, faces, mix,
+                [=] AMREX_GPU_DEVICE (int i, int j, int k, int n,
+                                      Real xlo, Real xhi, Real ylo, Real yhi, Real div)
+                {
+                    advance(i,j,k,n,xlo,xhi,ylo,yhi);
+                    const Real cff = dt_lev*pm(i,j,0)*pn(i,j,0);
+                    current(i,j,k,n) += cff*div;
+                });
+            } else {
+                remora_tracer::advect_tile<2>(bx, faces, advance);
+            }
         }
 #endif
         for (int i_comp=paired; i_comp < ncons; i_comp++) {

@@ -83,6 +83,64 @@ REMORA::t3dmix2_s (const Box& bx,
     if (Gpu::inLaunchRegion() &&
         (before(state.dataPtr()+state.size(), state_rhs.dataPtr()) ||
          before(state_rhs.dataPtr()+state_rhs.size(), state.dataPtr()))) {
+        // One producer for each horizontal face within a tile. Keep both
+        // tracers on the same thread so the face depths and masks can
+        // be reused. The last row and column supply the high faces.
+        if (bx.ok() && (ncomp == 1 || ncomp == 2)) {
+            constexpr int nx = 32, ny = 8, threads = nx*ny;
+            const auto lo = amrex::lbound(bx);
+            const auto hi = amrex::ubound(bx);
+            const int nbx = (bx.length(0)+nx-2)/(nx-1);
+            const int nby = (bx.length(1)+ny-2)/(ny-1);
+            const int nz = bx.length(2);
+            AnyCTO(TypeList<CompileTimeOptions<1,2>>{}, {ncomp},
+            [&] (auto const& f) { amrex::launch<threads>(nbx*nby*nz,Gpu::gpuStream(),f); },
+            [=] AMREX_GPU_DEVICE (auto components) noexcept
+            {
+                constexpr int count = decltype(components)::value;
+                __shared__ Real fx[count][threads], fy[count][threads];
+                const int tid = int(threadIdx.x);
+                const int b = int(blockIdx.x);
+                const int tx = tid % nx, ty = tid / nx;
+                const int i = lo.x + (b % nbx)*(nx-1) + tx;
+                const int j = lo.y + (b / (nbx*nz))*(ny-1) + ty;
+                const int k = lo.z + (b / nbx) % nz;
+                const bool own_x = tx < nx-1 && i <= hi.x;
+                const bool own_y = ty < ny-1 && j <= hi.y;
+                if (own_y && i <= hi.x+1) {
+                    const Real h = Hz(i,j,k)+Hz(i-1,j,k);
+                    const Real m = metu(i,j,0,MetricU::pmon_u);
+                    const Real mask = msku(i,j,0);
+                    #pragma unroll
+                    for (int n=0; n<count; ++n) {
+                        const Real coef = Real(0.25)*(diff2(i,j,0,n)+diff2(i-1,j,0,n))*m;
+                        const Real flux = coef*h*(state_rhs(i,j,k,n)-state_rhs(i-1,j,k,n));
+                        fx[n][tid] = remora_tracer::rounded_product(flux,mask);
+                    }
+                }
+                if (own_x && j <= hi.y+1) {
+                    const Real h = Hz(i,j,k)+Hz(i,j-1,k);
+                    const Real m = metv(i,j,0,MetricV::pnom_v);
+                    const Real mask = mskv(i,j,0);
+                    #pragma unroll
+                    for (int n=0; n<count; ++n) {
+                        const Real coef = Real(0.25)*(diff2(i,j,0,n)+diff2(i,j-1,0,n))*m;
+                        const Real flux = coef*h*(state_rhs(i,j,k,n)-state_rhs(i,j-1,k,n));
+                        fy[n][tid] = remora_tracer::rounded_product(flux,mask);
+                    }
+                }
+                __syncthreads();
+                if (own_x && own_y) {
+                    const Real cff = dt_lev*pm(i,j,0)*pn(i,j,0);
+                    #pragma unroll
+                    for (int n=0; n<count; ++n) {
+                        state(i,j,k,n) += cff*((fx[n][tid+1]-fx[n][tid])+
+                                               (fy[n][tid+nx]-fy[n][tid]));
+                    }
+                }
+            });
+            return;
+        }
         ParallelFor(bx, ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n)
         {
             // Round the masked faces as in the separate FX and FE arrays.

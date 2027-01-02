@@ -3,6 +3,8 @@
 #include <REMORA_BoxLocalLoops.H>
 #ifdef AMREX_USE_CUDA
 #include <type_traits>
+#include "REMORA_TracerPredictor.H"
+#include "REMORA_MomentumFluxes.H"
 #endif
 
 using namespace amrex;
@@ -639,7 +641,14 @@ REMORA::setup_step (int lev, Real time, Real dt_lev)
         Array4<Real> const& s_arr_rhs = S_old.array(mfi);
         Array4<Real> const& diff2_arr = vec_diff2[lev]->array(mfi);
 
-        t3dmix2(bx, s_arr, s_arr_rhs, diff2_arr, Hz, z_r, pm, pn, metu, metv, msku, mskv, dt_lev, ncomp, N);
+        bool mixed = false;
+#ifdef AMREX_USE_CUDA
+        mixed = remora_tracer::mix_with_predictor(solverChoice, ncons, bool(vec_ghats[lev]),
+                    bx, N, nrhs, nstp, 0, s_arr_rhs, s_arr);
+#endif
+        if (!mixed) {
+            t3dmix2(bx, s_arr, s_arr_rhs, diff2_arr, Hz, z_r, pm, pn, metu, metv, msku, mskv, dt_lev, ncomp, N);
+        }
 
         for (int itrac = Tracer_comp; itrac < ncons; ++itrac) {
             Array4<Real> const& diff2_arr_scalar = vec_diff2[lev]->array(mfi,itrac);
@@ -649,6 +658,88 @@ REMORA::setup_step (int lev, Real time, Real dt_lev)
 #ifdef AMREX_USE_CUDA
         const bool combine = Gpu::inLaunchRegion() && std::is_same_v<Real,double> &&
                              solverChoice.use_coriolis && solverChoice.use_curvilinear_grid;
+        // Pressure has been applied. Respect the intervening nudging stage
+        // whenever enabled and retain the general path for other layouts.
+        bool joint = combine && solverChoice.uv_Hadv_scheme == AdvectionScheme::upstream3 &&
+            N >= 2 && bx.ok() && bx.smallEnd(2) == 0 && bx.bigEnd(2) == N &&
+            enclosedCells(xbx) == bx && enclosedCells(ybx) == bx;
+#ifdef REMORA_USE_NETCDF
+        joint = joint && !solverChoice.do_m3_clim_nudg;
+#endif
+        if (joint) {
+            const Box cells = bx;
+            const RotatingMomentum rot{uold, vold, Hz, fomn,
+                 vec_dndx[lev]->const_array(mfi), vec_dmde[lev]->const_array(mfi), ru, rv, nrhs};
+            const auto omn_u = vec_metric_u[lev]->const_array(mfi,MetricU::omn_u);
+            const auto omn_v = vec_metric_v[lev]->const_array(mfi,MetricV::omn_v);
+            const auto dlo = amrex::lbound(geom[lev].Domain());
+            const auto dhi = amrex::ubound(geom[lev].Domain());
+            const bool is_periodic_in_x = geom[0].isPeriodic(0);
+            const bool is_periodic_in_y = geom[0].isPeriodic(1);
+            const remora_momentum::UpstreamFlux adv{uold, vold, Huon, Hvom, dlo, dhi,
+                                                      is_periodic_in_x, is_periodic_in_y, nrhs};
+            constexpr int nx = 32, ny = 8, threads = nx*ny;
+            const int nbx = (cells.length(0)+nx-1)/(nx-1);
+            const int nby = (cells.length(1)+ny-1)/(ny-1);
+            const auto lo = amrex::lbound(cells);
+            const auto hi = amrex::ubound(cells);
+            amrex::launch<threads>(nbx*nby*(N+1), Gpu::gpuStream(), [=] AMREX_GPU_DEVICE () noexcept
+            {
+                __shared__ Real fx[threads], fe[threads], gx[threads], ge[threads];
+                const int tid = threadIdx.x;
+                const int tx = tid%nx, ty = tid/nx;
+                const int b = static_cast<int>(blockIdx.x);
+                const int i = lo.x-1 + (b%nbx)*(nx-1) + tx;
+                const int j = lo.y-1 + (b/(nbx*(N+1)))*(ny-1) + ty;
+                const int k = (b/nbx)%(N+1);
+                const bool in_x = (i >= lo.x && i <= hi.x);
+                const bool in_y = (j >= lo.y && j <= hi.y);
+                // Rho and northeast corner values share the same slot index.
+                // Every valid face uses this slot and one or two lower neighbors.
+                __shared__ Real us[threads], vs[threads], omega[threads], curve[threads];
+                const bool rho_u = in_y && i <= hi.x+1;
+                const bool rho_v = in_x && j <= hi.y+1;
+                if (rho_u) { fx[tid] = adv.UFx(i,j,k); }
+                if (rho_v) { ge[tid] = adv.VFe(i,j,k); }
+                if (rho_u || rho_v) {
+                    const Real su = uold(i,j,k,nrhs)+uold(i+1,j,k,nrhs);
+                    const Real sv = vold(i,j,k,nrhs)+vold(i,j+1,k,nrhs);
+                    const Real a = Real(0.5)*sv, bval = Real(0.5)*su;
+                    const Real c = a*rot.dndx(i,j,0);
+                    const Real d = bval*rot.dmde(i,j,0);
+                    us[tid] = su;
+                    vs[tid] = sv;
+                    omega[tid] = Real(0.5)*Hz(i,j,k)*fomn(i,j,0);
+                    curve[tid] = Hz(i,j,k)*(c-d);
+                }
+                if (i <= hi.x && j <= hi.y) {
+                    fe[tid] = adv.UFe(i+1,j+1,k);
+                    gx[tid] = adv.VFx(i+1,j+1,k);
+                }
+                __syncthreads();
+                if (tx > 0 && ty > 0) {
+                    const int diag = tid-nx-1;
+                    if (rho_u) {
+                        Real r = ru(i,j,k,nrhs);
+                        r += Real(0.5)*(omega[tid]*vs[tid]+omega[tid-1]*vs[tid-1]);
+                        r += Real(0.5)*(remora_tracer::rounded_product(curve[tid],Real(0.5)*vs[tid])+
+                                       remora_tracer::rounded_product(curve[tid-1],Real(0.5)*vs[tid-1]));
+                        ru(i,j,k,nrhs) = r - ((fx[tid]-fx[tid-1])+(fe[tid-1]-fe[diag]));
+                    }
+                    if (rho_v) {
+                        Real r = rv(i,j,k,nrhs);
+                        r -= Real(0.5)*(omega[tid]*us[tid]+omega[tid-nx]*us[tid-nx]);
+                        r -= Real(0.5)*(remora_tracer::rounded_product(curve[tid],Real(0.5)*us[tid])+
+                                       remora_tracer::rounded_product(curve[tid-nx],Real(0.5)*us[tid-nx]));
+                        rv(i,j,k,nrhs) = r - ((gx[tid-nx]-gx[diag])+(ge[tid]-ge[tid-nx]));
+                    }
+                }
+            });
+            remora_momentum::integrate_momentum<0,false>(xbx,uold,ru,rufrc,{}, {},W,omn_u,sustr,bustr,nrhs,N);
+            remora_momentum::integrate_momentum<1,false>(ybx,vold,rv,rvfrc,{}, {},W,omn_v,svstr,bvstr,nrhs,N);
+            uv3dmix(xbx, ybx, u, v, uold, vold, rufrc, rvfrc, visc2_p, visc2_r, Hz, pm, pn, metr, metp, mskp, nrhs, 0, dt_lev);
+            continue;
+        }
         if (combine) {
             const RotatingMomentum terms{uold, vold, Hz, fomn,
                 vec_dndx[lev]->const_array(mfi), vec_dmde[lev]->const_array(mfi), ru, rv, nrhs};

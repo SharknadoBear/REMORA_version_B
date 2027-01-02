@@ -1,59 +1,8 @@
 #include <REMORA.H>
 
-#ifdef AMREX_USE_CUDA
-#include "REMORA_TracerFluxes.H"
-#endif
+#include "REMORA_MomentumFluxes.H"
 
 using namespace amrex;
-
-#ifdef AMREX_USE_CUDA
-namespace {
-/** Subtract the advective divergence and integrate in the original bottom-up order. */
-template <int Dir>
-void
-integrate_momentum (Box const& box, Array4<Real const> const& q,
-                    Array4<Real> const& rhs, Array4<Real> const& force,
-                    Array4<Real const> const& fx, Array4<Real const> const& fy,
-                    Array4<Real const> const& W, Array4<Real const> const& area,
-                    Array4<Real const> const& top, Array4<Real const> const& bottom,
-                    int nrhs, int N)
-{
-    ParallelFor(makeSlab(box,2,0), [=] AMREX_GPU_DEVICE (int i, int j, int)
-    {
-        constexpr int x = Dir == 0, y = Dir == 1;
-        constexpr Real a = Real(9.0)/Real(16.0), b = Real(1.0)/Real(16.0);
-        Real total = force(i,j,0);
-        Real low = zero;
-        const Real weight = area(i,j,0);
-        // A face owns the entire column. Only the preceding vertical flux
-        // and the running integral carry over from the previous layer.
-        for (int k = 0; k <= N; ++k) {
-            const int z = k+1;
-            Real high = zero;
-            if (z <= N) {
-                const int below = k == 0 ? 0 : k-1;
-                const int above = z == N ? N : z+1;
-                const Real speed = a*(q(i,j,k,nrhs)+q(i,j,z,nrhs))
-                                 - b*(q(i,j,below,nrhs)+q(i,j,above,nrhs));
-                const Real flow = a*(W(i,j,z)+W(i-x,j-y,z))
-                                - b*(W(i+x,j+y,z)+W(i-2*x,j-2*y,z));
-                high = remora_tracer::rounded_product(speed, flow);
-            }
-            const Real dx = fx(i+y,j,k)-fx(i-x,j,k);
-            const Real dy = fy(i,j+x,k)-fy(i,j-y,k);
-            const Real r = (rhs(i,j,k,nrhs)-(dx+dy)) - (high-low);
-            rhs(i,j,k,nrhs) = r;
-            total += r;
-            const Real wind = (k == N) ? top(i,j,0)*weight : zero;
-            const Real drag = (k == 0) ? -bottom(i,j,0)*weight : zero;
-            total += wind+drag;
-            low = high;
-        }
-        force(i,j,0) = total;
-    });
-}
-} // namespace
-#endif
 
 /**
  * @param[in   ] lev            level to operate on
@@ -124,8 +73,8 @@ REMORA::rhs_uv_3d (int lev,
     AMREX_ALWAYS_ASSERT(uv_hadv_scheme == AdvectionScheme::upstream3 ||
                         uv_hadv_scheme == AdvectionScheme::centered2);
 
-    //check this////////////
-    const Real Gadv = Real(-0.25);
+    const remora_momentum::UpstreamFlux adv{uold, vold, Huon, Hvom, dlo, dhi,
+                                              is_periodic_in_x, is_periodic_in_y, nrhs};
 
     if (uv_hadv_scheme == AdvectionScheme::upstream3) {
         // *************************************************************
@@ -148,29 +97,7 @@ REMORA::rhs_uv_3d (int lev,
         //
         ParallelFor(growLo(xbx,0,1), [=] AMREX_GPU_DEVICE (int i, int j, int k)
         {
-            Real cff1 = uold(i,j,k,nrhs)+uold(i+1,j,k,nrhs);
-
-            Real uxx_i   = uold(i-1,j,k,nrhs)-two*uold(i  ,j,k,nrhs)+uold(i+1,j,k,nrhs);
-            Real uxx_ip1 = uold(i  ,j,k,nrhs)-two*uold(i+1,j,k,nrhs)+uold(i+2,j,k,nrhs);
-            // Upwinding
-
-            Real Huxx_i   = Huon(i-1,j,k)-two*Huon(i  ,j,k)+Huon(i+1,j,k);
-            Real Huxx_ip1 = Huon(i  ,j,k)-two*Huon(i+1,j,k)+Huon(i+2,j,k);
-
-            if (i == dlo.x && !is_periodic_in_x) {
-                uxx_i = uxx_ip1;
-                Huxx_i = Huxx_ip1;
-            }
-            else if (i == dhi.x && !is_periodic_in_x) {
-                uxx_ip1 = uxx_i;
-                Huxx_ip1 = Huxx_i;
-            }
-
-            Real cff = (cff1 > zero) ? uxx_i : uxx_ip1;
-
-            Real Huon_avg = (Huon(i,j,k) + Huon(i+1,j,k));
-
-            UFx(i,j,k) = Real(0.25)*(cff1+Gadv*cff) * ( Huon_avg + Real(0.5)*Gadv*(Huxx_i + Huxx_ip1) );
+            UFx(i,j,k) = adv.UFx(i,j,k);
         });
 
         //
@@ -178,25 +105,7 @@ REMORA::rhs_uv_3d (int lev,
         //
         ParallelFor(growHi(xbx,1,1), [=] AMREX_GPU_DEVICE (int i, int j, int k)
         {
-            Real cff1 = uold(i,j,k,nrhs) + uold(i  ,j-1,k,nrhs);
-            Real cff2 = Hvom(i,j,k)      + Hvom(i-1,j  ,k);
-
-            Real uee_jm1 = uold(i,j-2,k,nrhs) - two*uold(i,j-1,k,nrhs) + uold(i  ,j,k,nrhs);
-            Real uee_j   = uold(i,j-1,k,nrhs) - two*uold(i,j  ,k,nrhs) + uold(i,j+1,k,nrhs);
-
-            if (j == dlo.y and !is_periodic_in_y) {
-                uee_jm1 = uee_j;
-            } else if (j == dhi.y+1 and !is_periodic_in_y) {
-                uee_j = uee_jm1;
-            }
-
-            // Upwinding
-            Real cff = (cff2 > zero) ?  uee_jm1 : uee_j;
-
-            Real Hvxx_i   = Hvom(i-1,j,k)-Real(2.0)*Hvom(i  ,j,k)+Hvom(i+1,j,k);
-            Real Hvxx_im1 = Hvom(i-2,j,k)-Real(2.0)*Hvom(i-1,j,k)+Hvom(i  ,j,k);
-
-            UFe(i,j,k) = Real(0.25) * (cff1+Gadv*cff)* (cff2+Gadv*Real(0.5)*(Hvxx_i + Hvxx_im1));
+            UFe(i,j,k) = adv.UFe(i,j,k);
         });
     } else if (uv_hadv_scheme == AdvectionScheme::centered2) {
         ParallelFor(growLo(xbx,0,1), [=] AMREX_GPU_DEVICE (int i, int j, int k)
@@ -227,51 +136,13 @@ REMORA::rhs_uv_3d (int lev,
         // Grow ybx by one in high x-direction
         ParallelFor(growHi(ybx,0,1), [=] AMREX_GPU_DEVICE (int i, int j, int k)
         {
-            Real cff1 = vold(i,j,k,nrhs) + vold(i-1,j  ,k,nrhs);
-            Real cff2 = Huon(i,j,k)      + Huon(i  ,j-1,k);
-
-            Real vxx_im1 = vold(i-2,j,k,nrhs)-Real(2.0)*vold(i-1,j,k,nrhs)+vold(i  ,j,k,nrhs);
-            Real vxx_i   = vold(i-1,j,k,nrhs)-Real(2.0)*vold(i  ,j,k,nrhs)+vold(i+1,j,k,nrhs);
-
-            if (i == dlo.x and !is_periodic_in_x) {
-                vxx_im1 = vxx_i;
-            } else if (i == dhi.x+1 and !is_periodic_in_x) {
-                vxx_i = vxx_im1;
-            }
-
-            // Upwinding
-            Real cff = (cff2 > zero) ? vxx_im1 : vxx_i;
-
-
-            Real Huee_j   = Huon(i,j-1,k)-Real(2.0)*Huon(i,j  ,k)+Huon(i,j+1,k);
-            Real Huee_jm1 = Huon(i,j-2,k)-Real(2.0)*Huon(i,j-1,k)+Huon(i,j  ,k);
-
-            VFx(i,j,k) = Real(0.25)*(cff1+Gadv*cff)* (cff2+Gadv*Real(0.5)*(Huee_j + Huee_jm1));
+            VFx(i,j,k) = adv.VFx(i,j,k);
         });
 
         // Grow ybx by one in low y-direction
         ParallelFor(growLo(ybx,1,1), [=] AMREX_GPU_DEVICE (int i, int j, int k)
         {
-            Real cff1=vold(i,j,k,nrhs)+vold(i,j+1,k,nrhs);
-
-            // Upwinding
-            Real vee_j    = vold(i,j-1,k,nrhs)-Real(2.0)*vold(i,j  ,k,nrhs)+ vold(i,j+1,k,nrhs);
-            Real vee_jp1  = vold(i,j  ,k,nrhs)-Real(2.0)*vold(i,j+1,k,nrhs)+ vold(i,j+2,k,nrhs);
-
-            Real Hvee_j   = Hvom(i,j-1,k)-Real(2.0)*Hvom(i,j  ,k)+Hvom(i,j+1,k);
-            Real Hvee_jp1 = Hvom(i,j  ,k)-Real(2.0)*Hvom(i,j+1,k)+Hvom(i,j+2,k);
-
-            if (j == dlo.y and !is_periodic_in_y) {
-                vee_j = vee_jp1;
-                Hvee_j = Hvee_jp1;
-            }
-            else if (j == dhi.y and !is_periodic_in_y) {
-                vee_jp1 = vee_j;
-                Hvee_jp1 = Hvee_j;
-            }
-            Real cff = (cff1 > zero) ? vee_j : vee_jp1;
-
-            VFe(i,j,k) = Real(0.25) * (cff1+Gadv*cff) * ( Hvom(i,j  ,k)+ Hvom(i,j+1,k) + Real(0.5) * Gadv * (Hvee_j + Hvee_jp1) );
+            VFe(i,j,k) = adv.VFe(i,j,k);
         });
     } else if (uv_hadv_scheme == AdvectionScheme::centered2) {
         ParallelFor(growHi(ybx,0,1), [=] AMREX_GPU_DEVICE (int i, int j, int k)
@@ -297,8 +168,8 @@ REMORA::rhs_uv_3d (int lev,
 #ifdef AMREX_USE_CUDA
     if (Gpu::inLaunchRegion() && std::is_same_v<Real,double> &&
         uv_hadv_scheme == AdvectionScheme::upstream3 && N >= 2) {
-        integrate_momentum<0>(xbx,uold,ru,rufrc,UFx,UFe,W,omn_u,sustr,bustr,nrhs,N);
-        integrate_momentum<1>(ybx,vold,rv,rvfrc,VFx,VFe,W,omn_v,svstr,bvstr,nrhs,N);
+        remora_momentum::integrate_momentum<0,true>(xbx,uold,ru,rufrc,UFx,UFe,W,omn_u,sustr,bustr,nrhs,N);
+        remora_momentum::integrate_momentum<1,true>(ybx,vold,rv,rvfrc,VFx,VFe,W,omn_v,svstr,bvstr,nrhs,N);
         return;
     }
 #endif

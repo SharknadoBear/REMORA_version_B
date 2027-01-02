@@ -485,8 +485,9 @@ enum ScratchComp : int { Dnew_comp, zwrk_comp, gzeta_comp, gzeta2_comp, gzetaSA_
 
 /** Components of the per-tile momentum fluxes: advection, viscosity, curvilinear terms */
 enum FluxComp : int { aUFx, aUFe, aVFx, aVFe, hUFx, hUFe, hVFx, hVFe, cUFx, cVFe, n_flux_comps };
-// Share only the depth factor. The face update still multiplies by the velocity sum.
-enum TileFlux : int { depth_f = n_flux_comps, n_tile_flux };
+// The tile retains the two raw face sums in the curvature planes.
+// Store the turn rate and Coriolis factor separately to keep both additions.
+enum TileFlux : int { depth_f = n_flux_comps, curve_f, n_tile_flux };
 
 /** Time-stepping scheme of a fast step */
 enum Scheme : int { first_step, leapfrog, adams_moulton };
@@ -813,6 +814,7 @@ struct FreeSurfaceAndFluxes : ScratchFields
         }
     }
 
+    template <bool Tiled = false>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
     void curv_rho (int i, int j) const noexcept
     {
@@ -821,8 +823,14 @@ struct FreeSurfaceAndFluxes : ScratchFields
         Real cff3 = cff1 * dndx(i,j,0);
         Real cff4 = cff2 * dmde(i,j,0);
         Real cff = (zeta(i,j,0,krhs)+h(i,j,0)) * (cff3 - cff4);
-        flx(i,j,0,cUFx) = cff * cff1;
-        flx(i,j,0,cVFe) = cff * cff2;
+        if constexpr (Tiled) {
+            flx(i,j,0,cUFx) = vbar(i,j,0,krhs) + vbar(i,j+1,0,krhs);
+            flx(i,j,0,cVFe) = ubar(i,j,0,krhs) + ubar(i+1,j,0,krhs);
+            flx(i,j,0,curve_f) = cff;
+        } else {
+            flx(i,j,0,cUFx) = cff * cff1;
+            flx(i,j,0,cVFe) = cff * cff2;
+        }
     }
 };
 
@@ -837,6 +845,23 @@ struct MomentumStep : ScratchFields
     Array4<Real const> fcor, metr, msku, mskv, flx;
     Real g_half, mcff1, mcff2, mcff3;
     int krhs, kstp, knew, ptsk;
+
+    template <bool Cached, int Component>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    Real speed_sum (int i, int j) const noexcept
+    {
+        if constexpr (Cached) { return flx(i,j,0,Component); }
+        if constexpr (Component == cUFx) { return vbar(i,j,0,krhs)+vbar(i,j+1,0,krhs); }
+        return ubar(i,j,0,krhs)+ubar(i+1,j,0,krhs);
+    }
+
+    template <bool Cached, int Component>
+    AMREX_GPU_DEVICE AMREX_FORCE_INLINE
+    Real curvature (int i, int j) const noexcept
+    {
+        if constexpr (!Cached) { return flx(i,j,0,Component); }
+        return remora_tracer::rounded_product(flx(i,j,0,curve_f),Real(0.5)*flx(i,j,0,Component));
+    }
 
     /** Depth times half the local Coriolis area factor at a rho point. */
     template <bool Cached>
@@ -872,7 +897,7 @@ struct MomentumStep : ScratchFields
 
     template <bool Tiled = false>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    Real rhs_u_pgadv (int i, int j, int wrap = 0) const noexcept
+    Real rhs_u_pgadv (int i, int j) const noexcept
     {
         Real rhs = g_half * on_u(i,j,0) *
                       ((    h(i-1,j,0) +     h(i,j,0))*
@@ -884,7 +909,7 @@ struct MomentumStep : ScratchFields
                        (quadratic_pressure<Tiled>(i-1,j)-quadratic_pressure<Tiled>(i,j)));
 
         rhs -= ((flx(i,j  ,0,aUFx)-flx(i-1,j,0,aUFx)) +
-                (flx(i,j+1-wrap,0,aUFe)-flx(i  ,j,0,aUFe)));
+                (flx(i-int(Tiled),j+1-int(Tiled),0,aUFe)-flx(i-int(Tiled),j-int(Tiled),0,aUFe)));
         return rhs;
     }
 
@@ -901,27 +926,27 @@ struct MomentumStep : ScratchFields
                              (zwrk(i,j-1,0)- zwrk(i,j  ,0)))+
                        (quadratic_pressure<Tiled>(i,j-1)-quadratic_pressure<Tiled>(i,j)));
 
-        rhs -= ((flx(i+1,j,0,aVFx)-flx(i  ,j,0,aVFx)) +
+        rhs -= ((flx(i+1-int(Tiled),j-int(Tiled),0,aVFx)-flx(i-int(Tiled),j-int(Tiled),0,aVFx)) +
                 (flx(i  ,j,0,aVFe)-flx(i,j-1,0,aVFe)));
         return rhs;
     }
 
     template <bool Cached = false, class T1, class T2>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
-    Real rhs_u_more (int i, int j, Real rhs, T1 cor, T2 curv, int wrap = 0) const noexcept
+    Real rhs_u_more (int i, int j, Real rhs, T1 cor, T2 curv) const noexcept
     {
         if (cor.value) {
-            Real UFx_i   = rotation<Cached>(i  ,j) * (vbar(i  ,j,0,krhs)+vbar(i  ,j+1,0,krhs));
-            Real UFx_im1 = rotation<Cached>(i-1,j) * (vbar(i-1,j,0,krhs)+vbar(i-1,j+1,0,krhs));
+            Real UFx_i   = rotation<Cached>(i  ,j) * speed_sum<Cached,cUFx>(i  ,j);
+            Real UFx_im1 = rotation<Cached>(i-1,j) * speed_sum<Cached,cUFx>(i-1,j);
             rhs += Real(0.5)*(UFx_i + UFx_im1);
         }
 
         if (curv.value) {
-            rhs += Real(0.5) * (flx(i,j,0,cUFx) + flx(i-1,j,0,cUFx));
+            rhs += Real(0.5) * (curvature<Cached,cUFx>(i,j) + curvature<Cached,cUFx>(i-1,j));
         }
 
         const Real cff1=Real(0.5)*(pn(i-1,j,0)+pn(i,j,0))*(flx(i,j  ,0,hUFx)-flx(i-1,j,0,hUFx));
-        const Real cff2=Real(0.5)*(pm(i-1,j,0)+pm(i,j,0))*(flx(i,j+1-wrap,0,hUFe)-flx(i  ,j,0,hUFe));
+        const Real cff2=Real(0.5)*(pm(i-1,j,0)+pm(i,j,0))*(flx(i-int(Cached),j+1-int(Cached),0,hUFe)-flx(i-int(Cached),j-int(Cached),0,hUFe));
         return rhs + (cff1+cff2);
     }
 
@@ -930,16 +955,16 @@ struct MomentumStep : ScratchFields
     Real rhs_v_more (int i, int j, Real rhs, T1 cor, T2 curv) const noexcept
     {
         if (cor.value) {
-            Real VFe_j   = rotation<Cached>(i,j  ) * (ubar(i,j  ,0,krhs)+ubar(i+1,j  ,0,krhs));
-            Real VFe_jm1 = rotation<Cached>(i,j-1) * (ubar(i,j-1,0,krhs)+ubar(i+1,j-1,0,krhs));
+            Real VFe_j   = rotation<Cached>(i,j  ) * speed_sum<Cached,cVFe>(i,j  );
+            Real VFe_jm1 = rotation<Cached>(i,j-1) * speed_sum<Cached,cVFe>(i,j-1);
             rhs -= Real(0.5)*(VFe_j + VFe_jm1);
         }
 
         if (curv.value) {
-            rhs -= Real(0.5) * (flx(i,j,0,cVFe) + flx(i,j-1,0,cVFe));
+            rhs -= Real(0.5) * (curvature<Cached,cVFe>(i,j) + curvature<Cached,cVFe>(i,j-1));
         }
 
-        const Real cff1=Real(0.5)*(pn(i,j-1,0)+pn(i,j,0))*(flx(i+1,j,0,hVFx)-flx(i,j  ,0,hVFx));
+        const Real cff1=Real(0.5)*(pn(i,j-1,0)+pn(i,j,0))*(flx(i+1-int(Cached),j-int(Cached),0,hVFx)-flx(i-int(Cached),j-int(Cached),0,hVFx));
         const Real cff2=Real(0.5)*(pm(i,j-1,0)+pm(i,j,0))*(flx(i  ,j,0,hVFe)-flx(i,j-1,0,hVFe));
         return rhs + (cff1-cff2);
     }
@@ -1584,7 +1609,7 @@ REMORA::advance_2d (int lev,
         // Without nudging, the first predictor can couple each face on its
         // owning thread. The two stencils communicate through the scratch and
         // flux data. Recompute their one-cell overlap in each block, keeping
-        // the 16 temporary planes in shared memory. Each output, including the
+        // the 17 temporary planes in shared memory. Each output, including the
         // ghost ring of zeta, has one owner. Only that thread may use its
         // new value for the next transport or the time averages.
         if (Gpu::inLaunchRegion() && std::is_same_v<Real,double> && direct
@@ -1599,7 +1624,7 @@ REMORA::advance_2d (int lev,
             constexpr int nx = 32;
             constexpr int ny = 9;
             constexpr int threads = nx * ny;
-            const int blocks_x = (bxD.length(0) + nx - 2) / (nx - 2);
+            const int blocks_x = (bxD.length(0) + nx - 1) / (nx - 1);
             const int blocks_y = (bxD.length(1) + ny - 1) / (ny - 1);
             const Dim3 lo = amrex::lbound(bxD);
             const Dim3 hi = amrex::ubound(bxD);
@@ -1623,7 +1648,8 @@ REMORA::advance_2d (int lev,
                     out(i,j,0,viscosity_x_r) = on*on*vr(i,j,0);
                     out(i,j,0,viscosity_y_r) = om*om*vr(i,j,0);
                     const bool interior = i >= lo.x && j >= lo.y;
-                    out(i,j,0,mask_word) = TileMasks::pack(r(i,j,0), interior ? p(i,j,0) : zero,
+                    const bool corner = i <= hi.x && j <= hi.y;
+                    out(i,j,0,mask_word) = TileMasks::pack(r(i,j,0), corner ? p(i+1,j+1,0) : zero,
                         interior && j <= hi.y ? u(i,j,0) : zero,
                         interior && i <= hi.x ? v(i,j,0) : zero);
                     out(i,j,0,coriolis_area) = f(i,j,0)*mr(i,j,0,MetricR::omn);
@@ -1700,7 +1726,7 @@ REMORA::advance_2d (int lev,
                     }
                     return;
                 }
-                const int x0 = lo.x + (block % blocks_x) * (nx - 2) - 1;
+                const int x0 = lo.x + (block % blocks_x) * (nx - 1) - 1;
                 const int y0 = lo.y + (block / blocks_x) * (ny - 1) - 1;
                 const int i = x0 + tx;
                 const int j = y0 + ty;
@@ -1719,7 +1745,7 @@ REMORA::advance_2d (int lev,
                 constexpr std::integral_constant<int,1> on{};
                 Real masks = one;
                 if (i <= hi.x + 1 && j <= hi.y + 1) {
-                    const bool save = (tx > 0 || i < lo.x) && tx < nx - 1
+                    const bool save = (tx > 0 || i < lo.x)
                                    && (ty > 0 || j < lo.y);
                     masks = coeff(i,j,0,mask_word);
                     s.zeta_step<true,fused>(i, j, sch, on, save,
@@ -1731,28 +1757,25 @@ REMORA::advance_2d (int lev,
                     if (j >= lo.y && j <= hi.y) { s.adv_u_rho(i, j, on); }
                     if (i >= lo.x && i <= hi.x) { s.adv_v_rho(i, j, on); }
                     s.visc_rho<true>(i, j, coeff);
-                    s.curv_rho(i, j);
+                    s.curv_rho<true>(i, j);
                     s.flx(i,j,0,depth_f) = Real(0.5)*(s.zeta(i,j,0,s.krhs)+s.h(i,j,0))
                                          * coeff(i,j,0,coriolis_area);
-                    // The first row supplies the low rho point and the high
-                    // corner. Other rows keep their own corners. Only the top
-                    // u face reads the wraparound address in shared memory.
-                    const int shift = ty == 0 ? ny : 0;
-                    const int jp = j + shift;
-                    if (i >= lo.x && jp <= hi.y+1) {
+                    // A thread builds its rho terms and the northeast psi terms from
+                    // overlapping inputs. The corner planes start one point higher in x and y.
+                    // The old and next velocity stages still have distinct owners.
+                    if (i <= hi.x && j <= hi.y) {
                         auto corners = s;
-                        const Dim3 lower{x0, y0+shift, 0};
-                        const Dim3 upper{x0+nx, y0+shift+ny, 1};
+                        const Dim3 lower{x0+1, y0+1, 0};
+                        const Dim3 upper{x0+nx+1, y0+ny+1, 1};
                         corners.flx = Array4<Real>(temp + threads * rhs_ubar_comp, lower, upper, n_tile_flux);
-                        const Real word = ty == 0 ? coeff(i,jp,0,mask_word) : masks;
-                        corners.adv_u_psi(i, jp, on);
-                        corners.adv_v_psi(i, jp, on);
-                        corners.visc_psi<true>(i, jp, coeff,
-                            TileMasks::get<TileMasks::psi>(word, s.mskp, i, jp));
+                        corners.adv_u_psi(i+1, j+1, on);
+                        corners.adv_v_psi(i+1, j+1, on);
+                        corners.visc_psi<true>(i+1, j+1, coeff,
+                            TileMasks::get<TileMasks::psi>(masks, s.mskp, i+1, j+1));
                     }
                 }
                 __syncthreads();
-                if (tx > 0 && tx < nx - 1 && ty > 0) {
+                if (tx > 0 && ty > 0) {
                     auto m = ms;
                     m.kstp = s.kstp;
                     m.ptsk = s.ptsk;
@@ -1764,9 +1787,8 @@ REMORA::advance_2d (int lev,
                     const bool is_pred = decltype(sch)::value == first_step
                                        ? predictor_2d_step : decltype(sch)::value == leapfrog;
                     if (i <= hi.x+1 && j <= hi.y) {
-                        const int wrap = ty == ny-1 ? ny : 0;
-                        Real rhs = m.rhs_u_more<true>(i, j, m.rhs_u_pgadv<true>(i, j, wrap),
-                                                      on, on, wrap);
+                        Real rhs = m.rhs_u_more<true>(i, j, m.rhs_u_pgadv<true>(i, j),
+                                                      on, on);
                         if (decltype(sch)::value == first_step) {
                             rhs = combine_forcing(i,j,rhs,couple,rufrc,ru2d);
                         } else {

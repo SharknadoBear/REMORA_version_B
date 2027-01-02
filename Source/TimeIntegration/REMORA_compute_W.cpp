@@ -28,28 +28,31 @@ REMORA::compute_W (const Box& bx2d,
 #ifdef AMREX_USE_CUDA
     // Keep each short column's partial sums local. Integrate from the
     // bottom in the same order before correcting the interior interfaces.
-    if (Gpu::inLaunchRegion() && N < 16) {
-        ParallelFor(bx2d, [=] AMREX_GPU_DEVICE (int i, int j, int)
+    if (Gpu::inLaunchRegion() && N >= 0 && N < 16) {
+        // Generate every supported short length. The compiler can issue
+        // independent loads for different levels before their use in the
+        // bottom-up recurrence, with no inactive layers or runtime tests.
+        AnyCTO(TypeList<CompileTimeOptions<1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16>>{},
+               {N+1},
+        [&] (auto const& f) { ParallelFor(bx2d, f); },
+        [=] AMREX_GPU_DEVICE (int i, int j, int, auto capacity)
         {
-            GpuArray<Real,16> sum;
+            constexpr int width = decltype(capacity)::value;
+            GpuArray<Real,width> sum;
             Real w = zero;
             AMREX_UNROLL_LOOP(16)
-            for (int k = 0; k < 16; ++k) {
-                if (k <= N) {
-                    w = w - (Huon(i+1,j,k)-Huon(i,j,k)) - (Hvom(i,j+1,k)-Hvom(i,j,k));
-                    sum[k] = w;
-                }
+            for (int k = 0; k < width; ++k) {
+                w = w - (Huon(i+1,j,k)-Huon(i,j,k)) - (Hvom(i,j+1,k)-Hvom(i,j,k));
+                sum[k] = w;
             }
             const Real depth = h(i,j,0,0);
-            const Real scale = w / (z_w(i,j,N+1)+depth);
+            const Real scale = w / (z_w(i,j,width)+depth);
             W(i,j,0) = zero;
             AMREX_UNROLL_LOOP(16)
-            for (int k = 1; k < 16; ++k) {
-                if (k <= N) {
-                    W(i,j,k) = std::fma(-scale, z_w(i,j,k)+depth, sum[k-1]);
-                }
+            for (int k = 1; k < width; ++k) {
+                W(i,j,k) = std::fma(-scale, z_w(i,j,k)+depth, sum[k-1]);
             }
-            W(i,j,N+1) = zero;
+            W(i,j,width) = zero;
         });
         return;
     }
